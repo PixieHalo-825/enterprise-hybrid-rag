@@ -1,3 +1,4 @@
+import asyncio
 import math
 
 import httpx
@@ -17,6 +18,7 @@ class ModelServices:
         self.registry = ModelRegistry(settings)
         self._chat_clients = {}
         self._langfuse = None
+        self._local_reranker = None
 
     def embeddings(self):
         if not self.settings.embedding_api_key:
@@ -104,17 +106,27 @@ class ModelServices:
     async def rerank(self, query: str, hits: list[SearchHit], top_k: int):
         if not hits:
             return []
-        headers = {}
-        if self.settings.rerank_api_key:
-            headers["Authorization"] = f"Bearer {self.settings.rerank_api_key}"
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(
-                self.settings.rerank_url,
-                headers=headers,
-                json={"query": query, "texts": [hit.chunk.text for hit in hits], "truncate": True},
+        if self.settings.rerank_backend == "local":
+            if self._local_reranker is None:
+                from app.local_reranker import LocalReranker
+
+                self._local_reranker = LocalReranker(self.settings)
+            scores = await asyncio.to_thread(
+                self._local_reranker.score, query, [hit.chunk.text for hit in hits],
             )
-            response.raise_for_status()
-            results = response.json()
+            results = [{"index": index, "score": score} for index, score in enumerate(scores)]
+        else:
+            headers = {}
+            if self.settings.rerank_api_key:
+                headers["Authorization"] = f"Bearer {self.settings.rerank_api_key}"
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(
+                    self.settings.rerank_url,
+                    headers=headers,
+                    json={"query": query, "texts": [hit.chunk.text for hit in hits], "truncate": True},
+                )
+                response.raise_for_status()
+                results = response.json()
         if not isinstance(results, list) or len(results) != len(hits):
             raise ValueError("重排序服务返回了不完整的结果")
         ordered = []

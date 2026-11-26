@@ -121,7 +121,35 @@ Compose 提供基于 Hugging Face TEI 的 `BAAI/bge-reranker-v2-m3` CPU 服务�
 docker compose --profile models up -d reranker
 ```
 
-首次启动需要下载模型。在 `.env` 中设置 `RERANK_ENABLED=true`，默认重排地址为 `http://127.0.0.1:8081/rerank`，然后重启知识库服务。也可通过 `RERANK_URL` 和 `RERANK_API_KEY` 配置其他兼容 TEI 的重排服务。
+首次启动需要下载模型。在 `.env` 中设置 `RERANK_ENABLED=true` 和 `RERANK_BACKEND=tei`，默认重排地址为 `http://127.0.0.1:8081/rerank`，然后重启知识库服务。也可通过 `RERANK_URL` 和 `RERANK_API_KEY` 配置其他兼容 TEI 的重排服务。
+
+### Windows 本地重排序
+
+不使用 Docker 时，可以直接在本机加载 BGE 模型。使用支持 CUDA 12.8 的 NVIDIA 显卡时，可先安装对应的 PyTorch：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --index-url https://download.pytorch.org/whl/cu128 "torch==2.11.0+cu128"
+```
+
+然后安装依赖并下载模型（约 2.3 GB）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-local-reranker.txt
+@'
+from modelscope.hub.snapshot_download import snapshot_download
+
+snapshot_download(
+    "BAAI/bge-reranker-v2-m3",
+    local_dir="data/models/bge-reranker-v2-m3",
+    allow_patterns=[
+        "config.json", "model.safetensors", "sentencepiece.bpe.model",
+        "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json",
+    ],
+)
+'@ | .\.venv\Scripts\python.exe -
+```
+
+在 `.env` 中设置 `RERANK_ENABLED=true` 和 `RERANK_BACKEND=local`。模型目录由 `RERANK_MODEL_PATH` 指定，默认使用 `data/models/bge-reranker-v2-m3`；`RERANK_DEVICE=cpu` 使用 CPU，设置为 `cuda` 时需安装支持本机 NVIDIA 驱动的 PyTorch CUDA 版本。修改后重启服务。首次重排时会加载模型。
 
 ## 配置参考
 
@@ -132,7 +160,9 @@ docker compose --profile models up -d reranker
 | `QWEN_BASE_URL`、`QWEN_MODEL`、`QWEN_API_KEY` | 默认对话模型的初始配置 |
 | `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY` | 向量接口配置 |
 | `EMBEDDING_DIMENSIONS`、`EMBEDDING_BATCH_SIZE` | 向量维度和请求批量大小 |
-| `RERANK_ENABLED`、`RERANK_URL`、`RERANK_API_KEY` | 重排序开关和接口 |
+| `RERANK_ENABLED`、`RERANK_BACKEND` | 重排序开关和后端（`tei` 或 `local`） |
+| `RERANK_URL`、`RERANK_API_KEY` | TEI 重排序接口配置 |
+| `RERANK_MODEL_PATH`、`RERANK_DEVICE` | 本地 BGE 模型路径及运行设备 |
 | `KEYWORD_WEIGHT` | 混合检索中关键词排名的权重，默认 `0.55`；向量权重为 `1 - KEYWORD_WEIGHT` |
 | `LANGFUSE_ENABLED`、`LANGFUSE_HOST`、`LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY` | 可选的 Langfuse 跟踪和评估记录 |
 
@@ -172,7 +202,7 @@ docker compose --profile models up -d reranker
 | `POST` | `/api/evaluations/datasets/business` | 导入业务评估集 |
 | `POST` / `GET` | `/api/evaluations/runs` | 发起 / 查看评估任务 |
 
-配置 `APP_ACCESS_KEY` 后，除健康检查外的 `/api/` 请求需携带 `X-Access-Key` 请求头。直接调用 `/api/search` 或评估接口时，如果未部署重排服务，应在请求中明确设置 `"rerank": false`。
+配置 `APP_ACCESS_KEY` 后，除健康检查外的 `/api/` 请求需携带 `X-Access-Key` 请求头。直接调用 `/api/search` 或评估接口时，如果未部署重排后端，应在请求中明确设置 `"rerank": false`。
 
 ## 项目结构
 

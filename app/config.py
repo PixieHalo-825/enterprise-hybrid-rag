@@ -23,9 +23,12 @@ class Settings(BaseSettings):
     embedding_dimensions: int = Field(default=1024, ge=1, le=4096)
     embedding_batch_size: int = Field(default=10, ge=1, le=2048)
     embedding_query_instruction: str = ""
+    rerank_backend: Literal["tei", "local"] = "tei"
     rerank_url: str = "http://127.0.0.1:8081/rerank"
     rerank_api_key: str = ""
     rerank_enabled: bool = True
+    rerank_model_path: Path = Path("data/models/bge-reranker-v2-m3")
+    rerank_device: Literal["cpu", "cuda"] = "cpu"
     elasticsearch_url: str = "http://127.0.0.1:9200"
     elasticsearch_username: str = ""
     elasticsearch_password: str = ""
