@@ -1,0 +1,280 @@
+import hmac
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, File, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from openai import APIError
+
+from app import SERVICE_ID
+from app.config import get_settings
+from app.conversation import ConversationService
+from app.domain import ChatRequest, EvaluationRequest, SearchRequest
+from app.evaluation import EvaluationService, demo_documents
+from app.memory import EnterpriseMemory, LocalMemory
+from app.model_services import ModelServices
+from app.model_registry import ModelProfileInput
+from app.parsing import parse_document
+from app.retrieval import Retriever
+from app.stores.local import LocalStore
+
+
+logger = logging.getLogger("knowledge")
+settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    if settings.app_mode == "local":
+        store = LocalStore(settings)
+        await store.initialize()
+        memory = LocalMemory(settings)
+    else:
+        from app.stores.enterprise import EnterpriseStore
+
+        store = EnterpriseStore(settings)
+        await store.initialize()
+        memory = EnterpriseMemory(settings, store.es)
+        await memory.initialize()
+    models = ModelServices(settings)
+    retriever = Retriever(settings, store, models)
+    evaluation = EvaluationService(settings, store, retriever, models)
+    application.state.store = store
+    application.state.memory = memory
+    application.state.models = models
+    application.state.retriever = retriever
+    application.state.evaluation = evaluation
+    application.state.conversation = ConversationService(settings, store, memory, retriever, models)
+    try:
+        yield
+    finally:
+        await evaluation.close()
+        await memory.close()
+        await store.close()
+        models.close()
+
+
+app = FastAPI(title="企业知识库", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def authenticate(request: Request, call_next):
+    if request.url.path.startswith("/api/") and request.url.path != "/api/health" and settings.app_access_key:
+        supplied = request.headers.get("X-Access-Key", "")
+        if not hmac.compare_digest(supplied.encode("utf-8"), settings.app_access_key.encode("utf-8")):
+            return JSONResponse(status_code=401, content={"detail": "访问密钥无效或尚未填写"})
+    return await call_next(request)
+
+
+@app.exception_handler(ValueError)
+async def value_error_handler(request: Request, exc: ValueError):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(KeyError)
+async def key_error_handler(request: Request, exc: KeyError):
+    return JSONResponse(status_code=404, content={"detail": "指定的记录不存在"})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    if request.url.path.startswith("/api/models"):
+        message = exc.errors()[0]["msg"] if exc.errors() else "请求格式错误"
+        return JSONResponse(status_code=422, content={"detail": f"模型配置无效：{message}"})
+    from fastapi.exception_handlers import request_validation_exception_handler
+
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(httpx.HTTPError)
+async def model_error_handler(request: Request, exc: httpx.HTTPError):
+    logger.warning("模型服务调用失败：%s", exc)
+    return JSONResponse(status_code=503, content={"detail": f"模型服务连接或响应异常：{exc}"})
+
+
+@app.exception_handler(APIError)
+async def openai_error_handler(request: Request, exc: APIError):
+    logger.warning("模型服务调用失败：%s", exc)
+    return JSONResponse(status_code=503, content={"detail": f"模型服务调用失败：{exc}"})
+
+
+@app.get("/api/health")
+async def health():
+    return {"service": SERVICE_ID, "status": "ok", "auth_required": bool(settings.app_access_key)}
+
+
+@app.get("/api/overview")
+async def overview(request: Request):
+    statistics = await request.app.state.store.stats()
+    default_model = request.app.state.models.registry.get()
+    return {
+        "mode": settings.app_mode, **statistics,
+        "models": {
+            "chat": default_model.model, "chat_configured": bool(default_model.api_key),
+            "embedding": settings.embedding_model, "embedding_configured": bool(settings.embedding_api_key),
+            "rerank_enabled": settings.rerank_enabled,
+        },
+        "langfuse_enabled": settings.langfuse_enabled,
+    }
+
+
+@app.get("/api/models")
+async def list_models(request: Request):
+    return request.app.state.models.registry.list()
+
+
+@app.post("/api/models", status_code=201)
+async def create_model(request: Request, body: ModelProfileInput):
+    return request.app.state.models.registry.create(body)
+
+
+@app.put("/api/models/{profile_id}")
+async def update_model(request: Request, profile_id: str, body: ModelProfileInput):
+    models = request.app.state.models
+    profile = models.registry.update(profile_id, body)
+    models.forget_chat(profile_id)
+    return profile
+
+
+@app.put("/api/models/{profile_id}/default")
+async def default_model(request: Request, profile_id: str):
+    return request.app.state.models.registry.set_default(profile_id)
+
+
+@app.delete("/api/models/{profile_id}")
+async def delete_model(request: Request, profile_id: str):
+    models = request.app.state.models
+    models.registry.delete(profile_id)
+    models.forget_chat(profile_id)
+    return {"deleted": profile_id}
+
+
+@app.post("/api/models/{profile_id}/test")
+async def test_model(request: Request, profile_id: str):
+    models = request.app.state.models
+    profile = models.registry.get(profile_id)
+    await models.complete("你是连接测试助手，只需简短回答。", "请回复 OK。", f"model-check-{profile.id}", profile)
+    return {"status": "ok", "id": profile.id, "model": profile.model}
+
+
+@app.get("/api/documents")
+async def documents(request: Request, query: str = Query(default="", max_length=100),
+                    cursor: str | None = Query(default=None, max_length=1000), limit: int = Query(default=50, ge=1, le=100)):
+    result, next_cursor = await request.app.state.store.list_documents(limit=limit, query=query, cursor=cursor)
+    return {"items": [item.model_dump() for item in result], "next_cursor": next_cursor, "limit": limit}
+
+
+@app.post("/api/documents")
+async def upload_document(request: Request, file: UploadFile = File(...)):
+    if not file.filename:
+        raise ValueError("请选择文档")
+    content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
+    document, chunks = parse_document(file.filename, content, settings)
+    if await request.app.state.store.get_document(document.id):
+        raise ValueError("该文档已在知识库中")
+    vectors = await request.app.state.models.embed_documents([chunk.text for chunk in chunks])
+    await request.app.state.store.add_document(document, chunks, vectors, content)
+    return document.model_dump()
+
+
+@app.post("/api/demo/load")
+async def load_demo(request: Request):
+    pending = []
+    skipped = []
+    for item in demo_documents():
+        if await request.app.state.store.get_document(item["id"]):
+            skipped.append(item["id"])
+            continue
+        content = item["content"].encode("utf-8")
+        document, chunks = parse_document(item["title"], content, settings, item["id"])
+        pending.append((document, chunks, content))
+    if pending:
+        all_texts = [chunk.text for _, chunks, _ in pending for chunk in chunks]
+        all_vectors = await request.app.state.models.embed_documents(all_texts)
+        position = 0
+        for document, chunks, content in pending:
+            vectors = all_vectors[position:position + len(chunks)]
+            await request.app.state.store.add_document(document, chunks, vectors, content)
+            position += len(chunks)
+    return {"added": len(pending), "skipped": len(skipped)}
+
+
+@app.get("/api/documents/{document_id}/file")
+async def download_document(request: Request, document_id: str):
+    if not document_id.startswith(("doc-", "demo-")) or not document_id.replace("-", "").isalnum():
+        raise ValueError("文档编号无效")
+    document = await request.app.state.store.get_document(document_id)
+    if not document:
+        raise KeyError(document_id)
+    path = await request.app.state.store.original_path(document_id)
+    return FileResponse(path, filename=document.filename)
+
+
+@app.delete("/api/documents/{document_id}")
+async def delete_document(request: Request, document_id: str):
+    if not document_id.startswith(("doc-", "demo-")) or not document_id.replace("-", "").isalnum():
+        raise ValueError("文档编号无效")
+    await request.app.state.store.delete_document(document_id)
+    return {"deleted": document_id}
+
+
+@app.post("/api/search")
+async def search(request: Request, body: SearchRequest):
+    hits = await request.app.state.retriever.search(body.query, body.strategy, body.rerank, body.top_k)
+    return {"items": [hit.as_dict() for hit in hits]}
+
+
+@app.post("/api/chat")
+async def chat(request: Request, body: ChatRequest):
+    return await request.app.state.conversation.ask(body.session_id, body.question, body.model_id)
+
+
+@app.get("/api/sessions/{session_id}")
+async def session_history(request: Request, session_id: str):
+    if len(session_id) < 8 or len(session_id) > 80 or not session_id.replace("-", "").isalnum():
+        raise ValueError("会话编号无效")
+    return {"turns": await request.app.state.memory.history(session_id)}
+
+
+@app.get("/api/evaluations/datasets")
+async def datasets(request: Request):
+    return {"items": request.app.state.evaluation.datasets()}
+
+
+@app.get("/api/evaluations/datasets/{dataset}")
+async def dataset_contents(request: Request, dataset: str):
+    if dataset not in {"demo", "business"}:
+        raise ValueError("评估集不存在")
+    return {"items": [case.model_dump() for case in request.app.state.evaluation.cases(dataset)]}
+
+
+@app.post("/api/evaluations/datasets/business")
+async def import_dataset(request: Request, file: UploadFile = File(...)):
+    return request.app.state.evaluation.import_business(await file.read(10 * 1024 * 1024 + 1))
+
+
+@app.post("/api/evaluations/runs")
+async def start_evaluation(request: Request, body: EvaluationRequest):
+    return await request.app.state.evaluation.start(body)
+
+
+@app.get("/api/evaluations/runs")
+async def evaluation_runs(request: Request):
+    return {"items": request.app.state.evaluation.list_runs()}
+
+
+@app.get("/api/evaluations/runs/{run_id}")
+async def evaluation_run(request: Request, run_id: str):
+    if len(run_id) != 32 or not all(char in "0123456789abcdef" for char in run_id):
+        raise ValueError("评估任务编号无效")
+    return request.app.state.evaluation.get_run(run_id)
+
+
+frontend = Path(__file__).resolve().parent.parent / "frontend"
+app.mount("/", StaticFiles(directory=frontend, html=True), name="frontend")
+

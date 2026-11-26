@@ -1,0 +1,190 @@
+import asyncio
+import hashlib
+import json
+import math
+import os
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from app.domain import EvaluationRequest, GoldenCase
+from app.stores.local import atomic_json
+
+
+SAMPLE_PATH = Path(__file__).resolve().parent.parent / "sample_data" / "demo.json"
+
+
+def demo_documents():
+    return json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
+
+
+def demo_cases():
+    cases = []
+    for document in demo_documents():
+        for index, question in enumerate(document["questions"], start=1):
+            cases.append(GoldenCase(
+                id=f"{document['id']}-{index:02d}", question=question,
+                relevant_document_ids=[document["id"]], source="synthetic",
+            ))
+    return cases
+
+
+class EvaluationService:
+    def __init__(self, settings, store, retriever, models):
+        self.store = store
+        self.retriever = retriever
+        self.models = models
+        self.root = settings.data_dir / "evaluations"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.runs_dir = self.root / "runs"
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.business_path = self.root / "business.jsonl"
+        self.running: dict[str, dict] = {}
+        self.tasks: dict[str, asyncio.Task] = {}
+        self.start_lock = asyncio.Lock()
+
+    def cases(self, dataset: str):
+        if dataset == "demo":
+            return demo_cases()
+        if not self.business_path.exists():
+            return []
+        return [GoldenCase.model_validate_json(line) for line in self.business_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def datasets(self):
+        business = self.cases("business")
+        return [
+            {"id": "demo", "name": "模拟业务数据", "count": len(demo_cases()), "source": "synthetic"},
+            {"id": "business", "name": "真实业务数据", "count": len(business), "source": "business"},
+        ]
+
+    def import_business(self, content: bytes):
+        if len(content) > 10 * 1024 * 1024:
+            raise ValueError("评估集不能超过 10 MB")
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError("评估集必须使用 UTF-8 编码") from exc
+        cases = []
+        ids = set()
+        for number, line in enumerate(text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                case = GoldenCase.model_validate_json(line)
+            except Exception as exc:
+                raise ValueError(f"评估集第 {number} 行格式有误：{exc}") from exc
+            if case.source != "business":
+                raise ValueError(f"评估集第 {number} 行的 source 必须为 business")
+            if case.id in ids:
+                raise ValueError(f"评估集存在重复问题编号：{case.id}")
+            ids.add(case.id)
+            cases.append(case)
+        if not cases:
+            raise ValueError("评估集不能为空")
+        if len(cases) > 10000:
+            raise ValueError("单个评估集最多包含 10000 个问题")
+        temporary = self.business_path.with_name(f".business.{uuid4().hex}.tmp")
+        temporary.write_text("\n".join(case.model_dump_json() for case in cases) + "\n", encoding="utf-8")
+        os.replace(temporary, self.business_path)
+        return {"count": len(cases)}
+
+    async def start(self, request: EvaluationRequest):
+        async with self.start_lock:
+            if any(item["status"] in {"queued", "running"} for item in self.running.values()):
+                raise ValueError("已有评估任务正在运行")
+            cases = self.cases(request.dataset)
+            if not cases:
+                raise ValueError("该评估集没有问题，请先导入")
+            ids = {document_id for case in cases for document_id in case.relevant_document_ids}
+            documents = await asyncio.gather(*(self.store.get_document(document_id) for document_id in sorted(ids)))
+            missing = [document_id for document_id, document in zip(sorted(ids), documents, strict=True) if document is None]
+            if missing:
+                raise ValueError(f"评估集引用的文档尚未入库：{', '.join(missing[:10])}")
+            serialized = "\n".join(case.model_dump_json() for case in cases)
+            run_id = uuid4().hex
+            run = {
+                "id": run_id, "status": "queued", "dataset": request.dataset,
+                "dataset_hash": hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
+                "strategy": request.strategy, "rerank": request.rerank, "top_k": request.top_k,
+                "total": len(cases), "completed": 0, "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self.running[run_id] = run
+            self.tasks[run_id] = asyncio.create_task(self._run(run, cases))
+            return dict(run)
+
+    async def _run(self, run, cases):
+        run["status"] = "running"
+        rows = []
+        try:
+            for case in cases:
+                started = time.perf_counter()
+                hits = await self.retriever.search(case.question, run["strategy"], run["rerank"], run["top_k"])
+                latency = (time.perf_counter() - started) * 1000
+                retrieved = [hit.chunk.document_id for hit in hits]
+                relevant = set(case.relevant_document_ids)
+                found = relevant.intersection(retrieved)
+                first_rank = next((index for index, document_id in enumerate(retrieved, start=1) if document_id in relevant), None)
+                rows.append({
+                    "id": case.id, "question": case.question, "hit": bool(found),
+                    "recall": len(found) / len(relevant), "reciprocal_rank": 1 / first_rank if first_rank else 0,
+                    "latency_ms": round(latency, 2), "retrieved_document_ids": retrieved,
+                    "relevant_document_ids": case.relevant_document_ids,
+                })
+                run["completed"] = len(rows)
+            count = len(rows)
+            latencies = sorted(row["latency_ms"] for row in rows)
+            run["metrics"] = {
+                "hit_rate": sum(row["hit"] for row in rows) / count,
+                "recall": sum(row["recall"] for row in rows) / count,
+                "mrr": sum(row["reciprocal_rank"] for row in rows) / count,
+                "p95_latency_ms": latencies[math.ceil(count * 0.95) - 1],
+            }
+            run["results"] = rows
+            if self.models.settings.langfuse_enabled:
+                client = self.models.langfuse()
+                span = client.start_span(name="retrieval-evaluation", input={
+                    "dataset": run["dataset"], "strategy": run["strategy"], "top_k": run["top_k"],
+                }, metadata={"run_id": run["id"], "dataset_hash": run["dataset_hash"]})
+                span.update(output=run["metrics"])
+                for name, value in run["metrics"].items():
+                    client.create_score(trace_id=span.trace_id, name=name, value=value)
+                span.end()
+                client.flush()
+            run["status"] = "completed"
+        except asyncio.CancelledError:
+            run["status"] = "cancelled"
+            run["error"] = "服务停止，评估任务已取消"
+            raise
+        except Exception as exc:
+            run["status"] = "failed"
+            run["error"] = str(exc)
+        finally:
+            run["finished_at"] = datetime.now(timezone.utc).isoformat()
+            atomic_json(self.runs_dir / f"{run['id']}.json", run)
+            self.tasks.pop(run["id"], None)
+
+    def get_run(self, run_id: str):
+        if run_id in self.running:
+            return self.running[run_id]
+        path = self.runs_dir / f"{run_id}.json"
+        if not path.exists():
+            raise KeyError(run_id)
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def list_runs(self):
+        runs = {}
+        for path in self.runs_dir.glob("*.json"):
+            item = json.loads(path.read_text(encoding="utf-8"))
+            item.pop("results", None)
+            runs[item["id"]] = item
+        for run_id, run in self.running.items():
+            runs[run_id] = {key: value for key, value in run.items() if key != "results"}
+        return sorted(runs.values(), key=lambda item: item["created_at"], reverse=True)[:50]
+
+    async def close(self):
+        for task in self.tasks.values():
+            task.cancel()
+        if self.tasks:
+            await asyncio.gather(*list(self.tasks.values()), return_exceptions=True)
+
