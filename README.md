@@ -1,0 +1,195 @@
+# 知衡 · 企业级混合检索知识库
+
+一个面向金融和垂直领域资料的 RAG 知识库项目，支持文档入库、混合检索、带来源的问答、模型切换和检索效果评估。
+
+项目提供 Windows 启动器、本地轻量模式和 Elasticsearch + Redis 模式。仓库内的保险条款、研报和评估问题均为虚构演示数据。
+
+## 功能
+
+- **文档入库**：解析 PDF、TXT 和 Markdown，按页分块并生成向量；问答结果可查看原文片段和页码。
+- **混合检索**：并行执行 BM25 关键词检索和向量检索，使用加权 RRF 融合排名，可选 BGE 重排序。
+- **对话记忆**：结合最近对话和相关历史，支持追问改写与上下文长度控制。
+- **模型管理**：通过页面添加、测试和切换 OpenAI 兼容的对话模型，支持设置默认模型及额外请求参数。
+- **检索评估**：内置 12 份模拟文档和 60 个问题，支持导入业务评估集，比较 Hit Rate、Recall、MRR 和 P95 检索耗时。
+- **可观测性**：可选择接入 Langfuse，记录模型调用和评估结果。
+
+## 工作流程
+
+```text
+文档 → 解析与分块 → 向量化 → 本地文件索引 / Elasticsearch
+问题 + 最近对话 → 追问改写 → BM25 + 向量召回 → 加权 RRF → 可选重排
+检索片段 + 相关历史 → 模型生成回答及来源
+```
+
+本地模式将文档、哈希索引和向量保存在文件中，并使用内存中的索引检索，无需部署独立向量数据库。企业模式使用 Elasticsearch 存储文档索引和向量，Redis 保存近期对话，Elasticsearch 检索历史对话。两种模式都需要配置向量服务。
+
+## 快速开始
+
+### 1. 准备环境
+
+需要 Windows、Python 3.10 或更高版本（包含 tkinter），以及可用的 OpenAI 兼容对话和向量接口。安装依赖和调用模型服务需要网络访问。克隆私有仓库前，请使用有权限的 GitHub 账号完成身份验证。
+
+在 PowerShell 中执行：
+
+```powershell
+git clone https://github.com/PixieHalo-825/enterprise-hybrid-rag.git
+cd enterprise-hybrid-rag
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+notepad .env
+```
+
+如果已经有项目目录或 `.env`，请跳过相应的克隆或复制步骤。
+
+### 2. 配置模型
+
+在 `.env` 中填写对话模型和向量模型的接口地址、模型 ID 和密钥。以下是使用默认通义千问接口的示例：
+
+```dotenv
+APP_MODE=local
+
+QWEN_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+QWEN_MODEL=qwen3-32b
+QWEN_API_KEY=替换为对话模型密钥
+QWEN_EXTRA_BODY={"enable_thinking":false}
+
+EMBEDDING_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+EMBEDDING_MODEL=text-embedding-v4
+EMBEDDING_API_KEY=替换为向量模型密钥
+EMBEDDING_DIMENSIONS=1024
+EMBEDDING_BATCH_SIZE=10
+
+RERANK_ENABLED=false
+```
+
+完整配置见 [`.env.example`](.env.example)。首次体验若没有启动重排服务，请将 `RERANK_ENABLED` 设为 `false`；接入重排服务后可重新启用。
+
+向量接口需支持 OpenAI 兼容的 embeddings 请求及指定维度，`EMBEDDING_DIMENSIONS` 必须与实际返回的向量维度一致。其他模型服务商可能不接受 `enable_thinking`，请按其接口要求将 `QWEN_EXTRA_BODY` 修改为 `{}` 或相应参数。
+
+`QWEN_*` 用于初始化默认模型。通过“模型管理”保存配置后，请在页面中继续管理对话模型；向量模型仍由 `.env` 配置。修改 `.env` 后需重启服务。
+
+### 3. 启动并使用
+
+双击项目根目录的 [`启动知识库.bat`](启动知识库.bat)。启动器会启动服务并打开浏览器，地址为 `http://127.0.0.1:8000`；关闭启动器会停止由它启动的服务。
+
+也可在项目根目录直接启动：
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+1. 打开“知识库”，点击“载入演示资料”，或上传 PDF、TXT、Markdown 文档。
+2. 打开“智能问答”，选择对话模型并提问，例如“雇主责任险主要保障什么责任？”。
+3. 在“模型管理”中添加和测试其他模型，可设为默认模型或在问答页面直接切换。
+4. 在“检索评估”中选择演示数据、检索策略和 Top K，运行评估并比较结果。
+
+文本文件需使用 UTF-8 编码；扫描版 PDF 需先进行 OCR，带密码的 PDF 需先解除密码。默认单文件大小上限为 25 MB。文档入库会调用向量接口，问答及评估会调用相应模型服务，具体费用以服务商计费为准。
+
+## 部署模式
+
+### 本地模式
+
+`APP_MODE=local` 为默认模式。文档、向量、对话历史和评估数据存放在 `DATA_DIR`（默认 `./data`）中，适合本地体验和中小规模资料库。
+
+### Elasticsearch + Redis 模式
+
+安装 Docker Desktop 后，在项目根目录启动依赖：
+
+```powershell
+docker compose up -d elasticsearch redis
+```
+
+在 `.env` 中设置：
+
+```dotenv
+APP_MODE=enterprise
+APP_ACCESS_KEY=替换为访问密钥
+ELASTICSEARCH_URL=http://127.0.0.1:9200
+REDIS_URL=redis://127.0.0.1:6379/0
+```
+
+随后重启知识库服务，并在页面输入 `APP_ACCESS_KEY`。若 Elasticsearch 启用了认证，还需设置 `ELASTICSEARCH_USERNAME` 和 `ELASTICSEARCH_PASSWORD`。
+
+企业模式下，原始文件仍保存在本地 `DATA_DIR/enterprise/originals`，备份时需要同时保存数据目录和 Elasticsearch、Redis 数据。
+
+### 启用重排序
+
+Compose 提供基于 Hugging Face TEI 的 `BAAI/bge-reranker-v2-m3` CPU 服务：
+
+```powershell
+docker compose --profile models up -d reranker
+```
+
+首次启动需要下载模型。在 `.env` 中设置 `RERANK_ENABLED=true`，默认重排地址为 `http://127.0.0.1:8081/rerank`，然后重启知识库服务。也可通过 `RERANK_URL` 和 `RERANK_API_KEY` 配置其他兼容 TEI 的重排服务。
+
+## 配置参考
+
+| 配置 | 作用 |
+| --- | --- |
+| `DATA_DIR` | 本地数据目录，默认为 `./data` |
+| `APP_ACCESS_KEY` | API 共享访问密钥，企业模式必填 |
+| `QWEN_BASE_URL`、`QWEN_MODEL`、`QWEN_API_KEY` | 默认对话模型的初始配置 |
+| `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY` | 向量接口配置 |
+| `EMBEDDING_DIMENSIONS`、`EMBEDDING_BATCH_SIZE` | 向量维度和请求批量大小 |
+| `RERANK_ENABLED`、`RERANK_URL`、`RERANK_API_KEY` | 重排序开关和接口 |
+| `KEYWORD_WEIGHT` | 混合检索中关键词排名的权重，默认 `0.55`；向量权重为 `1 - KEYWORD_WEIGHT` |
+| `LANGFUSE_ENABLED`、`LANGFUSE_HOST`、`LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY` | 可选的 Langfuse 跟踪和评估记录 |
+
+混合检索对关键词和向量结果分别计算排名，并按 `关键词权重 / (RRF 常数 + 关键词排名) + 向量权重 / (RRF 常数 + 向量排名)` 融合。`CANDIDATE_COUNT`、`RRF_CONSTANT`、`RESULT_COUNT` 等参数也可通过环境变量调整。
+
+更改已入库文档使用的向量模型、维度或服务地址后，需要重新建立索引并导入文档。建议先备份原始资料和索引。
+
+## 业务评估
+
+在“检索评估”中导入 UTF-8 编码的 JSONL 文件，每行一个问题：
+
+```jsonl
+{"id":"q-001","question":"雇主责任险主要保障什么责任？","relevant_document_ids":["doc-替换为知识库中的文档编号"],"source":"business"}
+```
+
+每个问题的 `id` 必须唯一，`source` 必须为 `business`。先上传相关文档，再从知识库列表复制实际文档编号；评估前系统会检查标注文档是否已入库。导入会替换之前的业务评估集，文件上限为 10 MB，最多 10,000 个问题。
+
+- **Hit Rate**：至少命中一份相关文档的问题占比。
+- **Recall**：每个问题命中的相关文档数占其标注相关文档总数的比例，再对问题取平均。
+- **MRR**：首个相关文档在返回片段中的排名倒数，再对问题取平均。
+- **P95 耗时**：各问题检索及所选重排耗时的第 95 百分位。
+
+比较策略时应使用相同的评估集和 Top K，并保持文档库一致。内置数据仅用于演示，不代表真实业务效果。
+
+## API
+
+服务启动后可访问 `http://127.0.0.1:8000/docs` 查看完整接口。主要接口包括：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/health` | 服务状态 |
+| `GET` / `POST` | `/api/documents` | 文档列表 / 上传 |
+| `POST` | `/api/demo/load` | 载入演示资料 |
+| `GET` / `POST` | `/api/models` | 查看 / 添加对话模型 |
+| `POST` | `/api/search` | 关键词、向量或混合检索 |
+| `POST` | `/api/chat` | 知识库问答，可指定 `model_id` |
+| `POST` | `/api/evaluations/datasets/business` | 导入业务评估集 |
+| `POST` / `GET` | `/api/evaluations/runs` | 发起 / 查看评估任务 |
+
+配置 `APP_ACCESS_KEY` 后，除健康检查外的 `/api/` 请求需携带 `X-Access-Key` 请求头。直接调用 `/api/search` 或评估接口时，如果未部署重排服务，应在请求中明确设置 `"rerank": false`。
+
+## 项目结构
+
+```text
+app/                  服务、文档解析、检索、模型、记忆和评估逻辑
+app/stores/           本地及 Elasticsearch 存储实现
+frontend/             知识库网页
+sample_data/          虚构演示文档和问题
+launcher.py           Windows 图形启动器
+启动知识库.bat        Windows 启动入口
+.env.example          配置模板
+docker-compose.yml    Elasticsearch、Redis 和重排服务
+requirements.txt      Python 依赖
+```
+
+## 数据与部署说明
+
+- `.env` 和默认 `data/` 已加入 Git 忽略规则。页面保存的模型密钥存放在 `data/model_profiles.json`，请妥善保护数据目录；自定义数据目录时也需避免将其提交到版本库。
+- Compose 配置用于本机体验，Elasticsearch 未启用安全认证。当前应用使用共享访问密钥；正式部署需要根据环境完善认证、权限、传输加密和备份。
+- 仓库未提供百万级文档的压力测试或真实业务效果报告，实际延迟、容量及召回提升需使用目标数据和部署环境验证。
