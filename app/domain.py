@@ -15,6 +15,7 @@ class Document(BaseModel):
     embedding_dimensions: int
     embedding_endpoint_hash: str
     size_bytes: int
+    skipped_scanned_pages: list[int] = Field(default_factory=list)
 
 
 class Chunk(BaseModel):

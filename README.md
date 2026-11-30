@@ -9,9 +9,18 @@
 - **文档入库**：解析 PDF、TXT 和 Markdown，按页分块并生成向量；问答结果可查看原文片段和页码。
 - **混合检索**：并行执行 BM25 关键词检索和向量检索，使用加权 RRF 融合排名，可选 BGE 重排序。
 - **对话记忆**：结合最近对话和相关历史，支持追问改写与上下文长度控制。
-- **模型管理**：通过页面添加、测试和切换 OpenAI 兼容的对话模型，支持设置默认模型及额外请求参数。
+- **模型管理**：通过页面管理 OpenAI 兼容对话模型，以及本地或 OpenAI 兼容的向量模型；切换向量模型时重建索引。
 - **检索评估**：内置 12 份模拟文档和 60 个问题，支持导入业务评估集，比较 Hit Rate、Recall、MRR 和 P95 检索耗时。
 - **可观测性**：可选择接入 Langfuse，记录模型调用和评估结果。
+
+## 最近更新（2026-11-30）
+
+- 新增本地 BGE-M3 向量模型，以及向量模型的添加、测试、切换和重建进度界面；也可配置 OpenAI 兼容向量接口。
+- 切换向量模型时，系统在独立索引中重新生成文档向量，完成后启用新索引，保留原文档与旧索引。
+- 改进 PDF 部分扫描页处理、文档入库回滚、异步检索和企业模式对话历史读取，并优化会话与评估任务资源管理。
+- 改进本地重排序长度配置、模型连接复用、前端模型管理和启动器，新增自动化回归测试。
+
+模型权重、业务文档、密钥和本地索引不包含在仓库中；新环境请按下文安装依赖、下载模型并配置需要的服务。
 
 ## 工作流程
 
@@ -21,13 +30,13 @@
 检索片段 + 相关历史 → 模型生成回答及来源
 ```
 
-本地模式将文档、哈希索引和向量保存在文件中，并使用内存中的索引检索，无需部署独立向量数据库。企业模式使用 Elasticsearch 存储文档索引和向量，Redis 保存近期对话，Elasticsearch 检索历史对话。两种模式都需要配置向量服务。
+本地模式将文档、哈希索引和向量保存在文件中，并使用内存中的索引检索，无需部署独立向量数据库。企业模式使用 Elasticsearch 存储文档索引和向量，Redis 保存近期对话，Elasticsearch 检索历史对话。两种模式都可使用本地向量模型。
 
 ## 快速开始
 
 ### 1. 准备环境
 
-需要 Windows、Python 3.10 或更高版本（包含 tkinter），以及可用的 OpenAI 兼容对话和向量接口。安装依赖和调用模型服务需要网络访问。克隆私有仓库前，请使用有权限的 GitHub 账号完成身份验证。
+需要 Windows、Python 3.10 或更高版本（包含 tkinter）。生成问答需要可用的 OpenAI 兼容对话接口；本地向量模型在下载后无需向量服务。安装依赖和下载模型需要网络访问。克隆私有仓库前，请使用有权限的 GitHub 账号完成身份验证。
 
 在 PowerShell 中执行：
 
@@ -44,7 +53,7 @@ notepad .env
 
 ### 2. 配置模型
 
-在 `.env` 中填写对话模型和向量模型的接口地址、模型 ID 和密钥。以下是使用默认通义千问接口的示例：
+在 `.env` 中填写对话模型接口，并配置本地向量模型。以下是使用通义千问对话接口与本地 BGE-M3 的示例：
 
 ```dotenv
 APP_MODE=local
@@ -54,20 +63,34 @@ QWEN_MODEL=qwen3-32b
 QWEN_API_KEY=替换为对话模型密钥
 QWEN_EXTRA_BODY={"enable_thinking":false}
 
-EMBEDDING_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-EMBEDDING_MODEL=text-embedding-v4
-EMBEDDING_API_KEY=替换为向量模型密钥
+EMBEDDING_BACKEND=local
+EMBEDDING_MODEL=BAAI/bge-m3
+EMBEDDING_MODEL_PATH=./data/models/bge-m3
 EMBEDDING_DIMENSIONS=1024
-EMBEDDING_BATCH_SIZE=10
+EMBEDDING_DEVICE=auto
+EMBEDDING_BATCH_SIZE=4
 
 RERANK_ENABLED=false
 ```
 
 完整配置见 [`.env.example`](.env.example)。首次体验若没有启动重排服务，请将 `RERANK_ENABLED` 设为 `false`；接入重排服务后可重新启用。
 
-向量接口需支持 OpenAI 兼容的 embeddings 请求及指定维度，`EMBEDDING_DIMENSIONS` 必须与实际返回的向量维度一致。其他模型服务商可能不接受 `enable_thinking`，请按其接口要求将 `QWEN_EXTRA_BODY` 修改为 `{}` 或相应参数。
+安装本地模型依赖并下载 BGE-M3（约 2.3 GB）：
 
-`QWEN_*` 用于初始化默认模型。通过“模型管理”保存配置后，请在页面中继续管理对话模型；向量模型仍由 `.env` 配置。修改 `.env` 后需重启服务。
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-local-reranker.txt
+@'
+from modelscope.hub.snapshot_download import snapshot_download
+snapshot_download("BAAI/bge-m3", local_dir="data/models/bge-m3", allow_patterns=[
+    "config.json", "pytorch_model.bin", "sentencepiece.bpe.model",
+    "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json",
+])
+'@ | .\.venv\Scripts\python.exe -
+```
+
+本地向量模型和重排模型是两个独立模型。BGE-M3 用于生成向量，`bge-reranker-v2-m3` 用于重排序。也可以在“模型管理”添加 OpenAI 兼容的向量接口，维度必须与模型实际输出一致。其他对话模型服务商可能不接受 `enable_thinking`，请按其接口要求调整 `QWEN_EXTRA_BODY`。
+
+`QWEN_*` 和 `EMBEDDING_*` 用于初始化模型配置。通过“模型管理”保存或切换后，请在页面继续管理对应模型。
 
 ### 3. 启动并使用
 
@@ -81,10 +104,10 @@ RERANK_ENABLED=false
 
 1. 打开“知识库”，点击“载入演示资料”，或上传 PDF、TXT、Markdown 文档。
 2. 打开“智能问答”，选择对话模型并提问，例如“雇主责任险主要保障什么责任？”。
-3. 在“模型管理”中添加和测试其他模型，可设为默认模型或在问答页面直接切换。
+3. 在“模型管理”中添加、测试和切换对话模型或向量模型。
 4. 在“检索评估”中选择演示数据、检索策略和 Top K，运行评估并比较结果。
 
-文本文件需使用 UTF-8 编码；扫描版 PDF 需先进行 OCR，带密码的 PDF 需先解除密码。默认单文件大小上限为 25 MB。文档入库会调用向量接口，问答及评估会调用相应模型服务，具体费用以服务商计费为准。
+文本文件需使用 UTF-8 编码；纯扫描版 PDF 需先进行 OCR，混合文档中的纯图片扫描页会跳过并提示页码；带密码的 PDF 需先解除密码。默认单文件大小上限为 25 MB。选择本地向量模型时，文档向量化不调用云端向量服务；对话模型或其他接口的费用以服务商计费为准。
 
 ## 部署模式
 
@@ -158,17 +181,19 @@ snapshot_download(
 | `DATA_DIR` | 本地数据目录，默认为 `./data` |
 | `APP_ACCESS_KEY` | API 共享访问密钥，企业模式必填 |
 | `QWEN_BASE_URL`、`QWEN_MODEL`、`QWEN_API_KEY` | 默认对话模型的初始配置 |
-| `EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_KEY` | 向量接口配置 |
+| `EMBEDDING_BACKEND`、`EMBEDDING_MODEL` | 初始向量模型类型和模型 ID |
+| `EMBEDDING_MODEL_PATH`、`EMBEDDING_DEVICE`、`EMBEDDING_POOLING` | 本地模型目录、运行设备和池化方式 |
+| `EMBEDDING_BASE_URL`、`EMBEDDING_API_KEY` | OpenAI 兼容向量接口地址和密钥 |
 | `EMBEDDING_DIMENSIONS`、`EMBEDDING_BATCH_SIZE` | 向量维度和请求批量大小 |
 | `RERANK_ENABLED`、`RERANK_BACKEND` | 重排序开关和后端（`tei` 或 `local`） |
 | `RERANK_URL`、`RERANK_API_KEY` | TEI 重排序接口配置 |
-| `RERANK_MODEL_PATH`、`RERANK_DEVICE` | 本地 BGE 模型路径及运行设备 |
+| `RERANK_MODEL_PATH`、`RERANK_DEVICE`、`RERANK_MAX_LENGTH` | 本地 BGE 模型路径、运行设备和最大输入长度 |
 | `KEYWORD_WEIGHT` | 混合检索中关键词排名的权重，默认 `0.55`；向量权重为 `1 - KEYWORD_WEIGHT` |
 | `LANGFUSE_ENABLED`、`LANGFUSE_HOST`、`LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY` | 可选的 Langfuse 跟踪和评估记录 |
 
 混合检索对关键词和向量结果分别计算排名，并按 `关键词权重 / (RRF 常数 + 关键词排名) + 向量权重 / (RRF 常数 + 向量排名)` 融合。`CANDIDATE_COUNT`、`RRF_CONSTANT`、`RESULT_COUNT` 等参数也可通过环境变量调整。
 
-更改已入库文档使用的向量模型、维度或服务地址后，需要重新建立索引并导入文档。建议先备份原始资料和索引。
+在模型管理页面切换向量模型时，系统根据已存储的文档片段重建一份新索引，成功后启用；切换期间仍可检索，文档增删会等待完成，原文件和旧索引会保留。重建需要足够的磁盘和模型运行资源。
 
 ## 业务评估
 
@@ -197,6 +222,10 @@ snapshot_download(
 | `GET` / `POST` | `/api/documents` | 文档列表 / 上传 |
 | `POST` | `/api/demo/load` | 载入演示资料 |
 | `GET` / `POST` | `/api/models` | 查看 / 添加对话模型 |
+| `GET` / `POST` | `/api/embedding-models` | 查看 / 添加向量模型 |
+| `POST` | `/api/embedding-models/{id}/test` | 测试向量模型和输出维度 |
+| `POST` | `/api/embedding-models/{id}/activate` | 异步重建索引并切换模型 |
+| `GET` | `/api/embedding-models/switch/status` | 查看切换进度和结果 |
 | `POST` | `/api/search` | 关键词、向量或混合检索 |
 | `POST` | `/api/chat` | 知识库问答，可指定 `model_id` |
 | `POST` | `/api/evaluations/datasets/business` | 导入业务评估集 |

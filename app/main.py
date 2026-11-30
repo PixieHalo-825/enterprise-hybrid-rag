@@ -1,7 +1,9 @@
+import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 import httpx
 from fastapi import FastAPI, File, Query, Request, UploadFile
@@ -14,14 +16,15 @@ from app import SERVICE_ID
 from app.config import get_settings
 from app.conversation import ConversationService
 from app.domain import ChatRequest, EvaluationRequest, SearchRequest
+from app.embedding_manager import EmbeddingManager, create_store
+from app.embedding_registry import EmbeddingProfileInput, EmbeddingRegistry
 from app.evaluation import EvaluationService, demo_documents
 from app.memory import EnterpriseMemory, LocalMemory
-from app.model_services import ModelServices
 from app.model_registry import ModelProfileInput
+from app.model_services import ModelServices
 from app.parsing import parse_document
 from app.retrieval import Retriever
-from app.stores.local import LocalStore
-
+from app.stores.local import run_in_thread
 
 logger = logging.getLogger("knowledge")
 settings = get_settings()
@@ -30,33 +33,34 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     settings.data_dir.mkdir(parents=True, exist_ok=True)
+    embedding_registry = EmbeddingRegistry(settings)
+    active_settings = embedding_registry.get().apply(settings)
+    store = create_store(active_settings, embedding_registry.state.index_generation, require_existing=True)
+    await store.initialize()
+    await run_in_thread(embedding_registry.initialize)
     if settings.app_mode == "local":
-        store = LocalStore(settings)
-        await store.initialize()
         memory = LocalMemory(settings)
     else:
-        from app.stores.enterprise import EnterpriseStore
-
-        store = EnterpriseStore(settings)
-        await store.initialize()
         memory = EnterpriseMemory(settings, store.es)
         await memory.initialize()
-    models = ModelServices(settings)
-    retriever = Retriever(settings, store, models)
+    models = ModelServices(active_settings)
+    retriever = Retriever(active_settings, store, models)
     evaluation = EvaluationService(settings, store, retriever, models)
     application.state.store = store
     application.state.memory = memory
     application.state.models = models
     application.state.retriever = retriever
     application.state.evaluation = evaluation
-    application.state.conversation = ConversationService(settings, store, memory, retriever, models)
+    application.state.conversation = ConversationService(active_settings, store, memory, retriever, models)
+    application.state.embedding_manager = EmbeddingManager(active_settings, embedding_registry, application)
     try:
         yield
     finally:
         await evaluation.close()
+        await application.state.embedding_manager.close()
         await memory.close()
-        await store.close()
-        models.close()
+        await application.state.store.close()
+        await models.close()
 
 
 app = FastAPI(title="企业知识库", lifespan=lifespan)
@@ -83,7 +87,7 @@ async def key_error_handler(request: Request, exc: KeyError):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError):
-    if request.url.path.startswith("/api/models"):
+    if request.url.path.startswith(("/api/models", "/api/embedding-models")):
         message = exc.errors()[0]["msg"] if exc.errors() else "请求格式错误"
         return JSONResponse(status_code=422, content={"detail": f"模型配置无效：{message}"})
     from fastapi.exception_handlers import request_validation_exception_handler
@@ -110,17 +114,20 @@ async def health():
 
 @app.get("/api/overview")
 async def overview(request: Request):
-    statistics = await request.app.state.store.stats()
-    default_model = request.app.state.models.registry.get()
-    return {
-        "mode": settings.app_mode, **statistics,
-        "models": {
-            "chat": default_model.model, "chat_configured": bool(default_model.api_key),
-            "embedding": settings.embedding_model, "embedding_configured": bool(settings.embedding_api_key),
-            "rerank_enabled": settings.rerank_enabled,
-        },
-        "langfuse_enabled": settings.langfuse_enabled,
-    }
+    manager = request.app.state.embedding_manager
+    async with manager.access.read():
+        statistics = await request.app.state.store.stats()
+        default_model = request.app.state.models.registry.get()
+        return {
+            "mode": settings.app_mode, **statistics,
+            "models": {
+                "chat": default_model.model, "chat_configured": bool(default_model.api_key),
+                "embedding": request.app.state.models.settings.embedding_model,
+                "embedding_configured": manager.configured(manager.registry.get()),
+                "rerank_enabled": settings.rerank_enabled,
+            },
+            "langfuse_enabled": settings.langfuse_enabled,
+        }
 
 
 @app.get("/api/models")
@@ -162,28 +169,85 @@ async def test_model(request: Request, profile_id: str):
     return {"status": "ok", "id": profile.id, "model": profile.model}
 
 
+@app.get("/api/embedding-models")
+async def embedding_models(request: Request):
+    manager = request.app.state.embedding_manager
+    return {**manager.registry.list(), "switch": dict(manager.status)}
+
+
+@app.post("/api/embedding-models", status_code=201)
+async def create_embedding_model(request: Request, body: EmbeddingProfileInput):
+    manager = request.app.state.embedding_manager
+    async with manager.control_lock:
+        manager.require_idle()
+        return await run_in_thread(manager.registry.save, body)
+
+
+@app.put("/api/embedding-models/{profile_id}")
+async def update_embedding_model(request: Request, profile_id: str, body: EmbeddingProfileInput):
+    manager = request.app.state.embedding_manager
+    async with manager.control_lock:
+        manager.require_idle()
+        return await run_in_thread(manager.registry.save, body, profile_id)
+
+
+@app.delete("/api/embedding-models/{profile_id}")
+async def delete_embedding_model(request: Request, profile_id: str):
+    manager = request.app.state.embedding_manager
+    async with manager.control_lock:
+        manager.require_idle()
+        await run_in_thread(manager.registry.delete, profile_id)
+    return {"deleted": profile_id}
+
+
+@app.post("/api/embedding-models/{profile_id}/test")
+async def test_embedding_model(request: Request, profile_id: str):
+    return await request.app.state.embedding_manager.test(profile_id)
+
+
+@app.post("/api/embedding-models/{profile_id}/activate", status_code=202)
+async def activate_embedding_model(request: Request, profile_id: str):
+    return await request.app.state.embedding_manager.start_switch(profile_id)
+
+
+@app.get("/api/embedding-models/switch/status")
+async def embedding_switch_status(request: Request):
+    return request.app.state.embedding_manager.status
+
+
 @app.get("/api/documents")
 async def documents(request: Request, query: str = Query(default="", max_length=100),
                     cursor: str | None = Query(default=None, max_length=1000), limit: int = Query(default=50, ge=1, le=100)):
-    result, next_cursor = await request.app.state.store.list_documents(limit=limit, query=query, cursor=cursor)
+    async with request.app.state.embedding_manager.access.read():
+        result, next_cursor = await request.app.state.store.list_documents(limit=limit, query=query, cursor=cursor)
     return {"items": [item.model_dump() for item in result], "next_cursor": next_cursor, "limit": limit}
 
 
 @app.post("/api/documents")
-async def upload_document(request: Request, file: UploadFile = File(...)):
+async def upload_document(request: Request, file: Annotated[UploadFile, File()]):
     if not file.filename:
         raise ValueError("请选择文档")
     content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
-    document, chunks = parse_document(file.filename, content, settings)
-    if await request.app.state.store.get_document(document.id):
-        raise ValueError("该文档已在知识库中")
-    vectors = await request.app.state.models.embed_documents([chunk.text for chunk in chunks])
-    await request.app.state.store.add_document(document, chunks, vectors, content)
+    manager = request.app.state.embedding_manager
+    async with manager.mutation_lock, manager.access.read():
+        active_settings = request.app.state.models.settings
+        document, chunks = await asyncio.to_thread(parse_document, file.filename, content, active_settings)
+        if await request.app.state.store.get_document(document.id):
+            raise ValueError("该文档已在知识库中")
+        vectors = await request.app.state.models.embed_documents([chunk.text for chunk in chunks])
+        await request.app.state.store.add_document(document, chunks, vectors, content)
     return document.model_dump()
 
 
 @app.post("/api/demo/load")
 async def load_demo(request: Request):
+    manager = request.app.state.embedding_manager
+    async with manager.mutation_lock, manager.access.read():
+        return await _load_demo(request)
+
+
+async def _load_demo(request: Request):
+    active_settings = request.app.state.models.settings
     pending = []
     skipped = []
     for item in demo_documents():
@@ -191,7 +255,7 @@ async def load_demo(request: Request):
             skipped.append(item["id"])
             continue
         content = item["content"].encode("utf-8")
-        document, chunks = parse_document(item["title"], content, settings, item["id"])
+        document, chunks = await asyncio.to_thread(parse_document, item["title"], content, active_settings, item["id"])
         pending.append((document, chunks, content))
     if pending:
         all_texts = [chunk.text for _, chunks, _ in pending for chunk in chunks]
@@ -208,10 +272,11 @@ async def load_demo(request: Request):
 async def download_document(request: Request, document_id: str):
     if not document_id.startswith(("doc-", "demo-")) or not document_id.replace("-", "").isalnum():
         raise ValueError("文档编号无效")
-    document = await request.app.state.store.get_document(document_id)
-    if not document:
-        raise KeyError(document_id)
-    path = await request.app.state.store.original_path(document_id)
+    async with request.app.state.embedding_manager.access.read():
+        document = await request.app.state.store.get_document(document_id)
+        if not document:
+            raise KeyError(document_id)
+        path = await request.app.state.store.original_path(document_id)
     return FileResponse(path, filename=document.filename)
 
 
@@ -219,26 +284,31 @@ async def download_document(request: Request, document_id: str):
 async def delete_document(request: Request, document_id: str):
     if not document_id.startswith(("doc-", "demo-")) or not document_id.replace("-", "").isalnum():
         raise ValueError("文档编号无效")
-    await request.app.state.store.delete_document(document_id)
+    manager = request.app.state.embedding_manager
+    async with manager.mutation_lock, manager.access.read():
+        await request.app.state.store.delete_document(document_id)
     return {"deleted": document_id}
 
 
 @app.post("/api/search")
 async def search(request: Request, body: SearchRequest):
-    hits = await request.app.state.retriever.search(body.query, body.strategy, body.rerank, body.top_k)
+    async with request.app.state.embedding_manager.access.read():
+        hits = await request.app.state.retriever.search(body.query, body.strategy, body.rerank, body.top_k)
     return {"items": [hit.as_dict() for hit in hits]}
 
 
 @app.post("/api/chat")
 async def chat(request: Request, body: ChatRequest):
-    return await request.app.state.conversation.ask(body.session_id, body.question, body.model_id)
+    async with request.app.state.embedding_manager.access.read():
+        return await request.app.state.conversation.ask(body.session_id, body.question, body.model_id)
 
 
 @app.get("/api/sessions/{session_id}")
 async def session_history(request: Request, session_id: str):
     if len(session_id) < 8 or len(session_id) > 80 or not session_id.replace("-", "").isalnum():
         raise ValueError("会话编号无效")
-    return {"turns": await request.app.state.memory.history(session_id)}
+    async with request.app.state.embedding_manager.access.read():
+        return {"turns": await request.app.state.memory.history(session_id)}
 
 
 @app.get("/api/evaluations/datasets")
@@ -254,13 +324,17 @@ async def dataset_contents(request: Request, dataset: str):
 
 
 @app.post("/api/evaluations/datasets/business")
-async def import_dataset(request: Request, file: UploadFile = File(...)):
+async def import_dataset(request: Request, file: Annotated[UploadFile, File()]):
     return request.app.state.evaluation.import_business(await file.read(10 * 1024 * 1024 + 1))
 
 
 @app.post("/api/evaluations/runs")
 async def start_evaluation(request: Request, body: EvaluationRequest):
-    return await request.app.state.evaluation.start(body)
+    manager = request.app.state.embedding_manager
+    async with manager.control_lock:
+        manager.require_idle()
+        async with manager.access.read():
+            return await request.app.state.evaluation.start(body)
 
 
 @app.get("/api/evaluations/runs")

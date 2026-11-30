@@ -1,12 +1,13 @@
 import asyncio
 import json
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from app.config import Settings
 from app.domain import MemoryContext
-from app.stores.local import tokenize
+from app.stores.local import run_in_thread, tokenize
 
 
 class LocalMemory:
@@ -14,7 +15,7 @@ class LocalMemory:
         self.settings = settings
         self.root = settings.data_dir / "local" / "conversations"
         self.root.mkdir(parents=True, exist_ok=True)
-        self.locks: dict[str, asyncio.Lock] = {}
+        self.locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def _read(self, session_id: str):
         path = self.root / f"{session_id}.jsonl"
@@ -23,9 +24,19 @@ class LocalMemory:
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
     async def history(self, session_id: str):
-        return self._read(session_id)
+        lock = self.locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            return await run_in_thread(self._read, session_id)
+
+    async def recent(self, session_id: str):
+        return (await self.history(session_id))[-self.settings.recent_turns:]
 
     async def context(self, session_id: str, query: str):
+        lock = self.locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            return await run_in_thread(self._context, session_id, query)
+
+    def _context(self, session_id: str, query: str):
         turns = self._read(session_id)
         recent = turns[-self.settings.recent_turns:]
         older = turns[:-self.settings.recent_turns]
@@ -42,13 +53,16 @@ class LocalMemory:
     async def remember(self, session_id: str, question: str, answer: str, sources: list[dict], model: dict | None):
         turn = {
             "id": uuid4().hex, "session_id": session_id, "question": question,
-            "answer": answer, "sources": sources, "model": model, "created_at": datetime.now(timezone.utc).isoformat(),
+            "answer": answer, "sources": sources, "model": model, "created_at": datetime.now(UTC).isoformat(),
         }
         lock = self.locks.setdefault(session_id, asyncio.Lock())
         async with lock:
-            with (self.root / f"{session_id}.jsonl").open("a", encoding="utf-8") as output:
-                output.write(json.dumps(turn, ensure_ascii=False) + "\n")
+            await run_in_thread(self._append, session_id, turn)
         return turn
+
+    def _append(self, session_id: str, turn: dict):
+        with (self.root / f"{session_id}.jsonl").open("a", encoding="utf-8") as output:
+            output.write(json.dumps(turn, ensure_ascii=False) + "\n")
 
     async def close(self):
         pass
@@ -85,11 +99,29 @@ class EnterpriseMemory:
         return f"knowledge:conversation:{session_id}"
 
     async def history(self, session_id: str):
+        turns = []
+        cursor = None
+        while True:
+            body = {
+                "size": 500,
+                "query": {"term": {"session_id": session_id}},
+                "sort": [{"created_at": "asc"}, {"id": "asc"}],
+            }
+            if cursor:
+                body["search_after"] = cursor
+            result = await self.es.search(index=self.index, body=body)
+            hits = result["hits"]["hits"]
+            turns.extend(item["_source"] for item in hits)
+            if len(hits) < body["size"]:
+                return turns
+            cursor = hits[-1]["sort"]
+
+    async def recent(self, session_id: str):
         values = await self.redis.lrange(self._key(session_id), 0, -1)
         return [json.loads(value) for value in values]
 
     async def context(self, session_id: str, query: str):
-        recent = await self.history(session_id)
+        recent = await self.recent(session_id)
         clauses = {"filter": [{"term": {"session_id": session_id}}],
                    "must": [{"multi_match": {"query": query, "fields": ["question^2", "answer"]}}]}
         if recent:
@@ -101,9 +133,9 @@ class EnterpriseMemory:
     async def remember(self, session_id: str, question: str, answer: str, sources: list[dict], model: dict | None):
         turn = {
             "id": uuid4().hex, "session_id": session_id, "question": question,
-            "answer": answer, "sources": sources, "model": model, "created_at": datetime.now(timezone.utc).isoformat(),
+            "answer": answer, "sources": sources, "model": model, "created_at": datetime.now(UTC).isoformat(),
         }
-        await self.es.index(index=self.index, id=turn["id"], document=turn)
+        await self.es.index(index=self.index, id=turn["id"], document=turn, refresh="wait_for")
         value = json.dumps(turn, ensure_ascii=False)
         async with self.redis.pipeline(transaction=True) as pipeline:
             pipeline.rpush(self._key(session_id), value)

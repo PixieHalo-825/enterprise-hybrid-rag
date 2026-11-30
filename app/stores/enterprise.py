@@ -1,5 +1,5 @@
 import asyncio
-from pathlib import Path
+import logging
 
 from elasticsearch import AsyncElasticsearch
 from elasticsearch.helpers import async_bulk
@@ -7,6 +7,9 @@ from elasticsearch.helpers import async_bulk
 from app.config import Settings
 from app.domain import Chunk, Document, SearchHit
 from app.pagination import decode_cursor, encode_cursor
+from app.stores.local import atomic_bytes, run_in_thread
+
+logger = logging.getLogger("knowledge")
 
 
 def chinese_analysis():
@@ -25,8 +28,12 @@ class EnterpriseStore:
     document_index = "knowledge-documents-v1"
     chunk_index = "knowledge-chunks-v1"
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, generation: str | None = None, require_existing: bool = False):
         self.settings = settings
+        self.require_existing = require_existing and bool(generation)
+        if generation:
+            self.document_index = f"knowledge-documents-{generation}"
+            self.chunk_index = f"knowledge-chunks-{generation}"
         auth = None
         if settings.elasticsearch_username:
             auth = (settings.elasticsearch_username, settings.elasticsearch_password)
@@ -40,13 +47,17 @@ class EnterpriseStore:
         expected = {"embedding_model": self.settings.embedding_model,
                     "embedding_dimensions": self.settings.embedding_dimensions,
                     "embedding_endpoint_hash": self.settings.embedding_endpoint_hash()}
-        if not await self.es.indices.exists(index=self.document_index):
+        document_exists = await self.es.indices.exists(index=self.document_index)
+        chunk_exists = await self.es.indices.exists(index=self.chunk_index)
+        if self.require_existing and not (document_exists and chunk_exists):
+            raise ValueError("当前 Elasticsearch 向量索引不完整，请检查索引数据")
+        if not document_exists:
             await self.es.indices.create(index=self.document_index, body={"settings": chinese_analysis(), "mappings": {"_meta": expected, "properties": {
                 "id": {"type": "keyword"}, "filename": {"type": "text", "analyzer": "finance_text"},
                 "created_at": {"type": "date"}, "embedding_model": {"type": "keyword"},
                 "embedding_endpoint_hash": {"type": "keyword"},
             }}})
-        if not await self.es.indices.exists(index=self.chunk_index):
+        if not chunk_exists:
             await self.es.indices.create(index=self.chunk_index, body={
                 "settings": chinese_analysis(),
                 "mappings": {"_meta": expected, "properties": {
@@ -66,25 +77,48 @@ class EnterpriseStore:
             if index == self.chunk_index and properties["properties"]["embedding"]["dims"] != self.settings.embedding_dimensions:
                 raise ValueError("Elasticsearch 索引向量维度与当前配置不一致，请重新建立索引")
 
-    async def add_document(self, document: Document, chunks: list[Chunk], vectors, original: bytes):
+    async def add_document(self, document: Document, chunks: list[Chunk], vectors, original: bytes | None):
         async with self.lock:
             if await self.es.exists(index=self.document_index, id=document.id):
                 raise ValueError("该文档已在知识库中")
             if len(chunks) != len(vectors):
                 raise ValueError("文档分块与向量数量不一致")
             original_path = self.originals_dir / document.id
-            original_path.write_bytes(original)
+            if original is not None and await run_in_thread(original_path.exists):
+                raise ValueError("文档原文件已存在，请检查存储目录")
+            if original is None and not await run_in_thread(original_path.is_file):
+                raise ValueError(f"文档原文件不存在：{document.filename}")
             actions = (
                 {"_index": self.chunk_index, "_id": chunk.id,
                  "_source": {**chunk.model_dump(), "embedding": vector}}
                 for chunk, vector in zip(chunks, vectors, strict=True)
             )
+            indexing_started = False
+            document_attempted = False
             try:
+                if original is not None:
+                    await run_in_thread(atomic_bytes, original_path, original)
+                indexing_started = True
                 await async_bulk(self.es, actions, chunk_size=200, refresh="wait_for")
+                document_attempted = True
                 await self.es.index(index=self.document_index, id=document.id, document=document.model_dump(), refresh="wait_for")
-            except Exception:
-                await self.es.delete_by_query(index=self.chunk_index, query={"term": {"document_id": document.id}}, refresh=True)
-                original_path.unlink(missing_ok=True)
+            except BaseException:
+                if indexing_started:
+                    try:
+                        await self.es.indices.refresh(index=self.chunk_index)
+                        await self.es.delete_by_query(index=self.chunk_index, query={"term": {"document_id": document.id}}, refresh=True)
+                    except Exception:
+                        logger.exception("回滚 Elasticsearch 文档片段失败：%s", document.id)
+                if document_attempted:
+                    try:
+                        await self.es.options(ignore_status=404).delete(index=self.document_index, id=document.id, refresh="wait_for")
+                    except Exception:
+                        logger.exception("回滚 Elasticsearch 文档记录失败：%s", document.id)
+                if original is not None:
+                    try:
+                        await run_in_thread(original_path.unlink, missing_ok=True)
+                    except Exception:
+                        logger.exception("回滚文档原文件失败：%s", document.id)
                 raise
 
     async def delete_document(self, document_id: str):
@@ -93,7 +127,7 @@ class EnterpriseStore:
                 raise KeyError(document_id)
             await self.es.delete_by_query(index=self.chunk_index, query={"term": {"document_id": document_id}}, refresh=True)
             await self.es.delete(index=self.document_index, id=document_id, refresh="wait_for")
-            (self.originals_dir / document_id).unlink(missing_ok=True)
+            await run_in_thread((self.originals_dir / document_id).unlink, missing_ok=True)
 
     async def list_documents(self, limit: int = 50, query: str = "", cursor: str | None = None):
         query = query.strip()
@@ -114,6 +148,24 @@ class EnterpriseStore:
             return None
         result = await self.es.get(index=self.document_index, id=document_id)
         return Document.model_validate(result["_source"])
+
+    async def get_chunks(self, document_id: str):
+        chunks = []
+        cursor = None
+        while True:
+            body = {
+                "size": 500, "query": {"term": {"document_id": document_id}},
+                "_source": {"excludes": ["embedding"]},
+                "sort": [{"ordinal": "asc"}, {"id": "asc"}],
+            }
+            if cursor:
+                body["search_after"] = cursor
+            result = await self.es.search(index=self.chunk_index, body=body)
+            hits = result["hits"]["hits"]
+            chunks.extend(Chunk.model_validate(hit["_source"]) for hit in hits)
+            if len(hits) < body["size"]:
+                return chunks
+            cursor = hits[-1]["sort"]
 
     async def original_path(self, document_id: str):
         if not await self.get_document(document_id):

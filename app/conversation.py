@@ -1,11 +1,15 @@
 import asyncio
+import logging
 import re
+from weakref import WeakValueDictionary
 
 from app.config import Settings
 from app.domain import MemoryContext
 from app.model_registry import ModelProfile
 from app.model_services import ModelServices
 from app.retrieval import Retriever
+
+logger = logging.getLogger("knowledge")
 
 
 class ConversationService:
@@ -15,7 +19,7 @@ class ConversationService:
         self.memory = memory
         self.retriever = retriever
         self.models = models
-        self.locks: dict[str, asyncio.Lock] = {}
+        self.locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def _format_turns(self, turns: list[dict], budget: int):
         selected = []
@@ -57,8 +61,7 @@ class ConversationService:
             if not (await self.store.stats())["documents"]:
                 raise ValueError("知识库中还没有文档，请先上传文档")
             self.models.chat(profile)
-            history = await self.memory.history(session_id)
-            recent = history[-self.settings.recent_turns:]
+            recent = await self.memory.recent(session_id)
             standalone, rewrite_usage = await self._standalone_query(session_id, question, recent, profile)
             memory = await self.memory.context(session_id, standalone)
             hits = await self.retriever.search(
@@ -68,7 +71,7 @@ class ConversationService:
                 answer = "没有找到与问题相关的资料，请补充相关文档或调整问题。"
                 await self.memory.remember(session_id, question, answer, [], None)
                 return {"answer": answer, "sources": [], "model": None, "retrieval_query": standalone,
-                        "usage": {"rewrite": rewrite_usage}}
+                        "usage": {"rewrite": rewrite_usage}, "valid_citations": [], "invalid_citations": []}
 
             remaining = self.settings.context_char_budget
             references = []
@@ -91,8 +94,10 @@ class ConversationService:
             )
             answer, usage = await self.models.complete(system, human, session_id, profile)
             cited = [int(value) for value in re.findall(r"\[(\d+)\]", answer)]
-            if any(index < 1 or index > len(included) for index in cited):
-                raise ValueError("模型返回了无效的资料引用，请重新提问")
+            valid_citations = list(dict.fromkeys(index for index in cited if 1 <= index <= len(included)))
+            invalid_citations = list(dict.fromkeys(index for index in cited if index < 1 or index > len(included)))
+            if invalid_citations:
+                logger.warning("模型返回越界引用：%s", invalid_citations)
             sources = [hit.as_dict() for hit in included]
             await self.memory.remember(session_id, question, answer, sources, model_info)
             return {
@@ -102,5 +107,7 @@ class ConversationService:
                 "retrieval_query": standalone,
                 "usage": {"answer": usage, "rewrite": rewrite_usage},
                 "memory": {"recent_turns": len(memory.recent), "relevant_turns": len(memory.relevant)},
+                "valid_citations": valid_citations,
+                "invalid_citations": invalid_citations,
             }
 

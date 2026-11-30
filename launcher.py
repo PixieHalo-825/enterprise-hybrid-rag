@@ -13,7 +13,6 @@ from pathlib import Path
 
 from app import SERVICE_ID
 
-
 PROJECT_DIR = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 PORT = 8000
@@ -52,6 +51,7 @@ def inspect_port():
 
 def serve():
     import uvicorn
+
     from app.main import app
 
     config = uvicorn.Config(app, host=HOST, port=PORT, log_level="info", access_log=False)
@@ -219,7 +219,7 @@ class Launcher:
             code = self.process.wait()
             if not self.stop_requested.is_set():
                 error = f"服务已退出（代码 {code}），请查看运行记录。"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             error = f"启动服务失败：{exc}"
         finally:
             self.events.put(("finished", error))

@@ -9,16 +9,19 @@ from langsmith import tracing_context
 from app.config import Settings
 from app.domain import SearchHit
 from app.model_registry import ModelProfile, ModelRegistry
+from app.stores.local import run_in_thread
 
 
 class ModelServices:
     def __init__(self, settings: Settings):
         self.settings = settings
         self._embeddings = None
+        self._local_embedding = None
         self.registry = ModelRegistry(settings)
         self._chat_clients = {}
         self._langfuse = None
         self._local_reranker = None
+        self._rerank_client = httpx.AsyncClient(timeout=60)
 
     def embeddings(self):
         if not self.settings.embedding_api_key:
@@ -92,13 +95,22 @@ class ModelServices:
         return vectors
 
     async def embed_documents(self, texts: list[str]):
-        with tracing_context(enabled=False):
-            vectors = await self.embeddings().aembed_documents(texts)
+        if self.settings.embedding_backend == "local":
+            if self._local_embedding is None:
+                from app.local_embedding import LocalEmbedding
+
+                self._local_embedding = LocalEmbedding(self.settings)
+            vectors = await run_in_thread(self._local_embedding.encode, texts)
+        else:
+            with tracing_context(enabled=False):
+                vectors = await self.embeddings().aembed_documents(texts)
         return self._check_vectors(vectors, len(texts))
 
     async def embed_query(self, query: str):
         instruction = self.settings.embedding_query_instruction.strip()
         text = f"{instruction}\n{query}" if instruction else query
+        if self.settings.embedding_backend == "local":
+            return (await self.embed_documents([text]))[0]
         with tracing_context(enabled=False):
             vector = await self.embeddings().aembed_query(text)
         return self._check_vectors([vector], 1)[0]
@@ -111,7 +123,7 @@ class ModelServices:
                 from app.local_reranker import LocalReranker
 
                 self._local_reranker = LocalReranker(self.settings)
-            scores = await asyncio.to_thread(
+            scores = await run_in_thread(
                 self._local_reranker.score, query, [hit.chunk.text for hit in hits],
             )
             results = [{"index": index, "score": score} for index, score in enumerate(scores)]
@@ -119,14 +131,13 @@ class ModelServices:
             headers = {}
             if self.settings.rerank_api_key:
                 headers["Authorization"] = f"Bearer {self.settings.rerank_api_key}"
-            async with httpx.AsyncClient(timeout=60) as client:
-                response = await client.post(
-                    self.settings.rerank_url,
-                    headers=headers,
-                    json={"query": query, "texts": [hit.chunk.text for hit in hits], "truncate": True},
-                )
-                response.raise_for_status()
-                results = response.json()
+            response = await self._rerank_client.post(
+                self.settings.rerank_url,
+                headers=headers,
+                json={"query": query, "texts": [hit.chunk.text for hit in hits], "truncate": True},
+            )
+            response.raise_for_status()
+            results = response.json()
         if not isinstance(results, list) or len(results) != len(hits):
             raise ValueError("重排序服务返回了不完整的结果")
         ordered = []
@@ -153,8 +164,9 @@ class ModelServices:
             raise ValueError("模型没有返回有效文本")
         return message.content.strip(), message.usage_metadata or {}
 
-    def close(self):
+    async def close(self):
+        await self._rerank_client.aclose()
         if self._langfuse is not None:
-            self._langfuse.flush()
-            self._langfuse.shutdown()
+            await asyncio.to_thread(self._langfuse.flush)
+            await asyncio.to_thread(self._langfuse.shutdown)
 

@@ -1,15 +1,18 @@
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from app.domain import EvaluationRequest, GoldenCase
-from app.stores.local import atomic_json
+from app.stores.local import atomic_json, run_in_thread
+
+logger = logging.getLogger("knowledge")
 
 
 SAMPLE_PATH = Path(__file__).resolve().parent.parent / "sample_data" / "demo.json"
@@ -72,7 +75,7 @@ class EvaluationService:
                 continue
             try:
                 case = GoldenCase.model_validate_json(line)
-            except Exception as exc:
+            except ValueError as exc:
                 raise ValueError(f"评估集第 {number} 行格式有误：{exc}") from exc
             if case.source != "business":
                 raise ValueError(f"评估集第 {number} 行的 source 必须为 business")
@@ -107,7 +110,7 @@ class EvaluationService:
                 "id": run_id, "status": "queued", "dataset": request.dataset,
                 "dataset_hash": hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
                 "strategy": request.strategy, "rerank": request.rerank, "top_k": request.top_k,
-                "total": len(cases), "completed": 0, "created_at": datetime.now(timezone.utc).isoformat(),
+                "total": len(cases), "completed": 0, "created_at": datetime.now(UTC).isoformat(),
             }
             self.running[run_id] = run
             self.tasks[run_id] = asyncio.create_task(self._run(run, cases))
@@ -156,13 +159,27 @@ class EvaluationService:
             run["status"] = "cancelled"
             run["error"] = "服务停止，评估任务已取消"
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             run["status"] = "failed"
             run["error"] = str(exc)
         finally:
-            run["finished_at"] = datetime.now(timezone.utc).isoformat()
-            atomic_json(self.runs_dir / f"{run['id']}.json", run)
-            self.tasks.pop(run["id"], None)
+            run["finished_at"] = datetime.now(UTC).isoformat()
+            run_path = self.runs_dir / f"{run['id']}.json"
+            saved = False
+            try:
+                await run_in_thread(atomic_json, run_path, run)
+                saved = True
+            except asyncio.CancelledError:
+                saved = run_path.exists()
+                raise
+            except OSError:
+                run["status"] = "failed"
+                run["error"] = "评估结果保存失败，请检查存储目录"
+                logger.exception("评估结果保存失败：%s", run["id"])
+            finally:
+                if saved:
+                    self.running.pop(run["id"], None)
+                self.tasks.pop(run["id"], None)
 
     def get_run(self, run_id: str):
         if run_id in self.running:

@@ -1,5 +1,5 @@
 import hashlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -15,6 +15,7 @@ def parse_document(filename: str, content: bytes, settings: Settings, document_i
     if not content or len(content) > settings.max_upload_mb * 1024 * 1024:
         raise ValueError(f"文件为空或超过 {settings.max_upload_mb} MB")
 
+    scanned_pages = []
     if suffix == ".pdf":
         import pymupdf
 
@@ -23,15 +24,11 @@ def parse_document(filename: str, content: bytes, settings: Settings, document_i
                 if pdf.needs_pass:
                     raise ValueError("请先移除 PDF 密码")
                 pages = []
-                scanned_pages = []
                 for index, page in enumerate(pdf, start=1):
                     text = page.get_text("text")
                     if not text.strip() and page.get_images(full=True):
                         scanned_pages.append(index)
                     pages.append((index, text))
-                if scanned_pages:
-                    page_numbers = "、".join(map(str, scanned_pages[:10]))
-                    raise ValueError(f"PDF 第 {page_numbers} 页为扫描图像，请先进行 OCR")
         except pymupdf.FileDataError as exc:
             raise ValueError("PDF 文件无效或已损坏") from exc
     else:
@@ -61,10 +58,11 @@ def parse_document(filename: str, content: bytes, settings: Settings, document_i
                 ))
     document = Document(
         id=document_id, filename=safe_name, sha256=digest,
-        created_at=datetime.now(timezone.utc).isoformat(), pages=len(pages),
+        created_at=datetime.now(UTC).isoformat(), pages=len(pages),
         chunk_count=len(chunks), embedding_model=settings.embedding_model,
         embedding_dimensions=settings.embedding_dimensions,
         embedding_endpoint_hash=settings.embedding_endpoint_hash(), size_bytes=len(content),
+        skipped_scanned_pages=scanned_pages,
     )
     return document, chunks
 

@@ -112,13 +112,17 @@
 
       <section class="view page-view models-view" id="view-models" aria-labelledby="models-title">
         <div class="page-heading">
-          <div><div class="eyebrow">MODEL CONNECTIONS</div><h1 id="models-title">模型管理</h1><p>配置 OpenAI 兼容接口，在问答中按需切换模型。</p></div>
+          <div><div class="eyebrow">MODEL CONNECTIONS</div><h1 id="models-title">模型管理</h1><p>分别管理对话模型和向量检索模型。</p></div>
           <button class="button primary" id="add-model"><svg class="icon"><use href="#icon-plus"></use></svg>添加模型</button>
         </div>
         <div class="model-banner"><span class="model-banner-icon"><svg class="icon"><use href="#icon-model"></use></svg></span><div><strong>对话模型独立切换</strong><p>选择会保存在当前浏览器。默认模型用于新浏览器和未指定模型的接口请求。</p></div></div>
-        <div class="model-section-heading"><div><h2>已配置模型</h2><p>在这里维护地址、模型 ID 和密钥。</p></div><span class="small-tag" id="model-count">0 个</span></div>
+        <div class="model-section-heading"><div><h2>对话模型</h2><p>在这里维护地址、模型 ID 和密钥。</p></div><span class="small-tag" id="model-count">0 个</span></div>
         <div class="model-grid" id="model-list"></div>
         <p class="model-footnote">切换对话模型不会改变向量模型和已有索引。密钥保存在服务端本地数据目录，页面不会显示已保存的密钥。</p>
+        <div class="model-section-heading"><div><h2>向量模型</h2><p>用于文档向量化和语义检索；切换时将重新建立索引。</p></div><button class="button secondary" id="add-embedding-model" type="button">添加向量模型</button></div>
+        <div class="embedding-progress" id="embedding-progress" aria-live="polite" hidden><div class="progress-text"><span id="embedding-progress-label"></span><span id="embedding-progress-count"></span></div><div class="progress-track"><span id="embedding-progress-bar"></span></div><p id="embedding-progress-detail"></p></div>
+        <div class="model-grid" id="embedding-model-list"></div>
+        <p class="model-footnote">本地 BGE-M3 无需向量接口密钥。切换期间可继续检索，文档增删将在重建完成后继续；原文件和旧索引会保留。</p>
       </section>
 
       <section class="view page-view" id="view-evaluation" aria-labelledby="evaluation-title">
@@ -164,7 +168,7 @@
     <form id="model-form">
       <div class="model-dialog-header"><div><h2 id="model-form-title">添加模型</h2><p>填写模型服务提供的 OpenAI 兼容接口信息。</p></div><button class="icon-button" type="button" id="close-model-dialog" aria-label="关闭"><svg class="icon"><use href="#icon-close"></use></svg></button></div>
       <div class="model-form-fields">
-        <label id="model-preset-label">快速填写<select id="model-preset"><option value="custom">自定义接口</option><option value="qwen">通义千问 Qwen3</option><option value="deepseek">DeepSeek Flash</option></select></label>
+        <label id="model-preset-label">快速填写<select id="model-preset"><option value="custom">自定义接口</option><option value="qwen">通义千问 Qwen3</option><option value="deepseek">DeepSeek</option></select></label>
         <label>显示名称<input id="model-name" maxlength="80" placeholder="例如：团队 Qwen3" required></label>
         <label>API 地址<input id="model-base-url" type="url" maxlength="2048" placeholder="https://服务地址/v1" required><small>填写接口基础地址，不含 /chat/completions。</small></label>
         <label>模型 ID<input id="model-id" maxlength="200" placeholder="例如：qwen3-32b" required></label>
@@ -174,6 +178,28 @@
       </div>
       <div class="model-form-error" id="model-form-error" role="alert" hidden></div>
       <div class="model-dialog-actions"><button class="button secondary" id="cancel-model" type="button">取消</button><button class="button primary" id="save-model" type="submit">保存模型</button></div>
+    </form>
+  </dialog>
+  <dialog id="embedding-dialog" class="model-dialog">
+    <form id="embedding-form">
+      <div class="model-dialog-header"><div><h2 id="embedding-form-title">添加向量模型</h2><p>模型维度、池化方式和输入长度须与所选模型一致。</p></div><button class="icon-button" type="button" id="close-embedding-dialog" aria-label="关闭"><svg class="icon"><use href="#icon-close"></use></svg></button></div>
+      <div class="model-form-fields">
+        <label>显示名称<input id="embedding-name" maxlength="80" required></label>
+        <label>运行方式<select id="embedding-backend"><option value="local">本地 Transformers 模型</option><option value="openai">OpenAI 兼容向量接口</option></select></label>
+        <label>模型 ID<input id="embedding-id" maxlength="200" placeholder="例如：BAAI/bge-m3" required></label>
+        <label>向量维度<input id="embedding-dimensions" type="number" min="1" max="4096" value="1024" required></label>
+        <label class="embedding-local-field">模型目录<input id="embedding-path" maxlength="2048" placeholder="例如：data/models/bge-m3"><small>填写服务运行所在电脑上的模型目录。</small></label>
+        <label class="embedding-local-field">运行设备<select id="embedding-device"><option value="auto">自动选择</option><option value="cuda">CUDA 显卡</option><option value="cpu">CPU</option></select></label>
+        <label class="embedding-local-field">池化方式<select id="embedding-pooling"><option value="cls">CLS（BGE-M3）</option><option value="mean">Mean</option></select></label>
+        <label class="embedding-local-field">最大输入长度<input id="embedding-max-length" type="number" min="128" max="8192" value="1024"></label>
+        <label class="embedding-api-field">API 地址<input id="embedding-base-url" type="url" maxlength="2048" placeholder="https://服务地址/v1"></label>
+        <label class="embedding-api-field">API 密钥<input id="embedding-api-key" type="password" maxlength="4096" autocomplete="off"><small id="embedding-key-help"></small></label>
+        <label class="model-clear-key embedding-api-field" id="embedding-clear-key-label" hidden><input id="embedding-clear-key" type="checkbox">清除已保存的密钥</label>
+        <label>批量大小<input id="embedding-batch-size" type="number" min="1" max="2048" value="4" required></label>
+        <label>查询前缀（可选）<input id="embedding-instruction" maxlength="1000"><small>仅对查询使用；请按照模型要求填写。</small></label>
+      </div>
+      <div class="model-form-error" id="embedding-form-error" role="alert" hidden></div>
+      <div class="model-dialog-actions"><button class="button secondary" id="cancel-embedding" type="button">取消</button><button class="button primary" id="save-embedding" type="submit">保存模型</button></div>
     </form>
   </dialog>
   <script type="module" src="/app.js"></script>

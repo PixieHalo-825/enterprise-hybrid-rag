@@ -19,6 +19,11 @@ const state = {
   modelSelectionInitialized: false,
   editingModelId: "",
   embeddingConfigured: false,
+  embeddingModels: [],
+  editingEmbeddingId: "",
+  embeddingSwitch: { status: "idle" },
+  embeddingPollTimer: null,
+  rerankInitialized: false,
   busy: false,
   pollTimer: null,
 };
@@ -89,7 +94,7 @@ function switchView(view) {
   $("#breadcrumb-current").textContent = titles[view];
   if (view === "documents") refreshDocuments().catch(showError);
   if (view === "evaluation") refreshEvaluation().catch(showError);
-  if (view === "models") refreshModels().catch(showError);
+  if (view === "models") Promise.all([refreshModels(), refreshEmbeddingModels()]).catch(showError);
 }
 
 function showError(error) { notify(error.message || "操作失败，请稍后重试", true); }
@@ -105,7 +110,10 @@ async function refreshOverview() {
   $("#nav-document-count").textContent = info.documents.toLocaleString("zh-CN");
   state.embeddingConfigured = info.models.embedding_configured;
   updateModelStatus();
-  $("#eval-rerank").checked = info.models.rerank_enabled;
+  if (!state.rerankInitialized) {
+    $("#eval-rerank").checked = info.models.rerank_enabled;
+    state.rerankInitialized = true;
+  }
 }
 
 function renderSources(sources) {
@@ -304,7 +312,7 @@ function openModelForm(profile = null) {
 function applyModelPreset() {
   const presets = {
     qwen: { name: "Qwen3", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3-32b", extra_body: { enable_thinking: false } },
-    deepseek: { name: "DeepSeek Flash", base_url: "https://api.deepseek.com", model: "deepseek-flash", extra_body: { thinking: { type: "disabled" } } },
+    deepseek: { name: "DeepSeek", base_url: "https://api.deepseek.com", model: "deepseek-chat", extra_body: {} },
   };
   const preset = presets[$("#model-preset").value];
   if (!preset) return;
@@ -372,6 +380,151 @@ async function deleteModel(profile) {
   notify("模型已删除");
 }
 
+function embeddingSwitching() {
+  return ["queued", "running"].includes(state.embeddingSwitch.status);
+}
+
+async function refreshEmbeddingModels() {
+  const result = await api("/api/embedding-models");
+  state.embeddingModels = result.items;
+  state.embeddingSwitch = result.switch;
+  renderEmbeddingModels();
+  renderEmbeddingProgress();
+  clearTimeout(state.embeddingPollTimer);
+  if (embeddingSwitching()) state.embeddingPollTimer = setTimeout(() => pollEmbeddingSwitch().catch(showError), 1200);
+}
+
+function renderEmbeddingModels() {
+  const list = $("#embedding-model-list");
+  list.replaceChildren();
+  $("#add-embedding-model").disabled = embeddingSwitching();
+  for (const profile of state.embeddingModels) {
+    const card = document.createElement("article");
+    card.className = "model-card";
+    const local = profile.backend === "local";
+    const location = local ? profile.model_path : profile.base_url;
+    const keyState = local ? "本地运行，无需 API 密钥" : profile.has_api_key ? "密钥已配置" : "密钥待配置";
+    card.innerHTML = `<div class="model-card-head"><span class="model-avatar">${icon("model")}</span><div class="model-card-title"><strong>${escapeHtml(profile.name)}</strong><small>${local ? "本地向量模型" : "OpenAI 兼容向量接口"}</small></div>${profile.is_active ? '<span class="model-badge">使用中</span>' : ""}</div><div class="model-meta"><div class="model-meta-row"><span>模型 ID</span><strong>${escapeHtml(profile.model)}</strong></div><div class="model-meta-row"><span>${local ? "模型目录" : "接口地址"}</span><strong>${escapeHtml(location)}</strong></div><div class="model-meta-row"><span>向量维度</span><strong>${escapeHtml(profile.dimensions)}</strong></div><div class="model-key-state${!local && !profile.has_api_key ? " unconfigured" : ""}">${keyState}</div></div><div class="model-actions"><button type="button" class="button primary embedding-use">切换使用</button><button type="button" class="button secondary embedding-test">测试模型</button><button type="button" class="button secondary embedding-edit">编辑</button><button type="button" class="button secondary embedding-delete">删除</button></div>`;
+    card.querySelector(".embedding-use").disabled = profile.is_active || embeddingSwitching();
+    card.querySelector(".embedding-test").disabled = embeddingSwitching() || (!local && !profile.has_api_key);
+    card.querySelector(".embedding-edit").disabled = profile.is_active || embeddingSwitching();
+    card.querySelector(".embedding-delete").disabled = profile.is_active || embeddingSwitching();
+    card.querySelector(".embedding-use").addEventListener("click", () => activateEmbedding(profile).catch(showError));
+    card.querySelector(".embedding-test").addEventListener("click", (event) => testEmbedding(profile, event.currentTarget).catch(showError));
+    card.querySelector(".embedding-edit").addEventListener("click", () => openEmbeddingForm(profile));
+    card.querySelector(".embedding-delete").addEventListener("click", () => deleteEmbedding(profile).catch(showError));
+    list.append(card);
+  }
+}
+
+function renderEmbeddingProgress() {
+  const progress = state.embeddingSwitch;
+  $("#embedding-progress").hidden = progress.status === "idle";
+  const labels = { queued: "等待重建", running: "正在重建向量索引", completed: "向量模型已切换", failed: "向量模型切换失败", cancelled: "向量模型切换已取消" };
+  $("#embedding-progress-label").textContent = labels[progress.status] || progress.status;
+  $("#embedding-progress-count").textContent = `${progress.completed || 0} / ${progress.total || 0} 份`;
+  $("#embedding-progress-bar").style.width = `${progress.total ? progress.completed / progress.total * 100 : progress.status === "completed" ? 100 : 0}%`;
+  $("#embedding-progress-detail").textContent = progress.error || (embeddingSwitching() ? "重建期间可继续检索，文档增删将在完成后继续。" : "");
+}
+
+async function pollEmbeddingSwitch() {
+  state.embeddingSwitch = await api("/api/embedding-models/switch/status");
+  renderEmbeddingProgress();
+  if (embeddingSwitching()) {
+    state.embeddingPollTimer = setTimeout(() => pollEmbeddingSwitch().catch(showError), 1200);
+  } else {
+    state.embeddingPollTimer = null;
+    await Promise.all([refreshEmbeddingModels(), refreshOverview()]);
+    if (state.embeddingSwitch.status === "completed") notify("向量模型已切换，索引重建完成");
+    if (state.embeddingSwitch.error) notify(state.embeddingSwitch.error, true);
+  }
+}
+
+function updateEmbeddingFields() {
+  const local = $("#embedding-backend").value === "local";
+  $$(".embedding-local-field").forEach((label) => { label.hidden = !local; });
+  $$(".embedding-api-field").forEach((label) => { label.hidden = local; });
+  $("#embedding-path").required = local;
+  $("#embedding-base-url").required = !local;
+  const editing = state.embeddingModels.find((item) => item.id === state.editingEmbeddingId);
+  $("#embedding-clear-key-label").hidden = !editing?.has_api_key;
+}
+
+function openEmbeddingForm(profile = null) {
+  state.editingEmbeddingId = profile?.id || "";
+  $("#embedding-form").reset();
+  $("#embedding-form-title").textContent = profile ? "编辑向量模型" : "添加向量模型";
+  $("#embedding-name").value = profile?.name || "";
+  $("#embedding-backend").value = profile?.backend || "local";
+  $("#embedding-id").value = profile?.model || "";
+  $("#embedding-dimensions").value = profile?.dimensions || 1024;
+  $("#embedding-path").value = profile?.model_path || "";
+  $("#embedding-device").value = profile?.device || "auto";
+  $("#embedding-pooling").value = profile?.pooling || "cls";
+  $("#embedding-max-length").value = profile?.max_length || 1024;
+  $("#embedding-base-url").value = profile?.base_url || "";
+  $("#embedding-batch-size").value = profile?.batch_size || 4;
+  $("#embedding-instruction").value = profile?.query_instruction || "";
+  $("#embedding-api-key").disabled = false;
+  $("#embedding-api-key").placeholder = profile?.has_api_key ? "留空表示保留原密钥" : "填写向量服务密钥";
+  $("#embedding-key-help").textContent = profile?.has_api_key ? "更换接口地址时请重新填写或清除密钥。" : "无鉴权的本地兼容接口可使用任意占位值。";
+  $("#embedding-form-error").hidden = true;
+  updateEmbeddingFields();
+  $("#embedding-dialog").showModal();
+  $("#embedding-name").focus();
+}
+
+async function saveEmbedding() {
+  const id = state.editingEmbeddingId;
+  const body = {
+    name: $("#embedding-name").value.trim(), backend: $("#embedding-backend").value,
+    model: $("#embedding-id").value.trim(), dimensions: Number($("#embedding-dimensions").value),
+    model_path: $("#embedding-path").value.trim(), device: $("#embedding-device").value,
+    pooling: $("#embedding-pooling").value, max_length: Number($("#embedding-max-length").value),
+    base_url: $("#embedding-base-url").value.trim(), api_key: $("#embedding-api-key").value.trim() || null,
+    clear_api_key: $("#embedding-clear-key").checked, batch_size: Number($("#embedding-batch-size").value),
+    query_instruction: $("#embedding-instruction").value.trim(),
+  };
+  const button = $("#save-embedding");
+  button.disabled = true;
+  try {
+    await api(id ? `/api/embedding-models/${encodeURIComponent(id)}` : "/api/embedding-models", { method: id ? "PUT" : "POST", body });
+    $("#embedding-dialog").close();
+    await refreshEmbeddingModels();
+    notify(id ? "向量模型已更新" : "向量模型已添加");
+  } catch (error) {
+    $("#embedding-form-error").textContent = error.message;
+    $("#embedding-form-error").hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function testEmbedding(profile, button) {
+  button.disabled = true;
+  button.textContent = "测试中…";
+  try {
+    const result = await api(`/api/embedding-models/${encodeURIComponent(profile.id)}/test`, { method: "POST" });
+    notify(`${profile.name} 测试成功，向量维度 ${result.dimensions}`);
+  } finally {
+    button.disabled = false;
+    button.textContent = "测试模型";
+  }
+}
+
+async function activateEmbedding(profile) {
+  if (!confirm(`切换到“${profile.name}”需要重新建立全部文档的向量索引。重建期间可以继续检索，文档增删将等待完成。确定继续吗？`)) return;
+  await api(`/api/embedding-models/${encodeURIComponent(profile.id)}/activate`, { method: "POST" });
+  await refreshEmbeddingModels();
+}
+
+async function deleteEmbedding(profile) {
+  if (!confirm(`确定删除向量模型“${profile.name}”及其保存的密钥吗？`)) return;
+  await api(`/api/embedding-models/${encodeURIComponent(profile.id)}`, { method: "DELETE" });
+  await refreshEmbeddingModels();
+  notify("向量模型已删除");
+}
+
 async function refreshDocuments(reset = false) {
   if (reset) {
     state.documentCursor = null;
@@ -432,18 +585,25 @@ async function uploadFiles(files) {
   button.disabled = true;
   let succeeded = 0;
   const errors = [];
+  const skippedPages = [];
   try {
     for (const file of files) {
       button.textContent = `正在处理 ${succeeded + errors.length + 1} / ${files.length}`;
       const data = new FormData();
       data.append("file", file);
       try {
-        await api("/api/documents", { method: "POST", body: data });
+        const result = await api("/api/documents", { method: "POST", body: data });
         succeeded += 1;
+        if (result.skipped_scanned_pages.length) {
+          skippedPages.push(`${file.name}（第 ${result.skipped_scanned_pages.join("、")} 页）`);
+        }
       } catch (error) { errors.push(`${file.name}：${error.message}`); }
     }
     await refreshDocuments(true);
-    notify(errors.length ? `已上传 ${succeeded} 份；${errors.join("；")}` : `已上传 ${succeeded} 份文档`, errors.length > 0);
+    const messages = [`已上传 ${succeeded} 份文档`];
+    if (skippedPages.length) messages.push(`跳过扫描图像页：${skippedPages.join("；")}`);
+    if (errors.length) messages.push(errors.join("；"));
+    notify(messages.join("；"), errors.length > 0);
   } finally {
     button.disabled = false;
     button.innerHTML = `${icon("upload")}上传文档`;
@@ -452,7 +612,7 @@ async function uploadFiles(files) {
 }
 
 async function loadDemo() {
-  if (!confirm("将载入 12 份虚构演示资料，并调用已配置的向量接口。继续吗？")) return;
+  if (!confirm("将载入 12 份虚构演示资料，并使用当前向量模型。继续吗？")) return;
   const button = $("#load-demo");
   button.disabled = true;
   button.textContent = "正在载入…";
@@ -634,6 +794,15 @@ function bindEvents() {
   $("#close-model-dialog").addEventListener("click", () => $("#model-dialog").close());
   $("#cancel-model").addEventListener("click", () => $("#model-dialog").close());
   $("#model-form").addEventListener("submit", (event) => { event.preventDefault(); saveModel(); });
+  $("#add-embedding-model").addEventListener("click", () => openEmbeddingForm());
+  $("#embedding-backend").addEventListener("change", updateEmbeddingFields);
+  $("#embedding-clear-key").addEventListener("change", (event) => {
+    $("#embedding-api-key").disabled = event.target.checked;
+    if (event.target.checked) $("#embedding-api-key").value = "";
+  });
+  $("#close-embedding-dialog").addEventListener("click", () => $("#embedding-dialog").close());
+  $("#cancel-embedding").addEventListener("click", () => $("#embedding-dialog").close());
+  $("#embedding-form").addEventListener("submit", (event) => { event.preventDefault(); saveEmbedding(); });
   $("#chat-form").addEventListener("submit", (event) => { event.preventDefault(); sendQuestion($("#question-input").value); });
   $("#question-input").addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); $("#chat-form").requestSubmit(); }
@@ -693,7 +862,7 @@ function bindEvents() {
 }
 
 async function initializeWorkspace() {
-  await Promise.all([refreshOverview(), loadHistory(), refreshModels()]);
+  await Promise.all([refreshOverview(), loadHistory(), refreshModels(), refreshEmbeddingModels()]);
   $("#change-key").hidden = !state.authRequired;
 }
 

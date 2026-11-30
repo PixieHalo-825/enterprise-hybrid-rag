@@ -41,10 +41,12 @@ class LocalReranker:
                 batch = texts[offset:offset + 4]
                 inputs = self.tokenizer(
                     [query] * len(batch), batch, padding=True, truncation=True,
-                    max_length=512, return_tensors="pt",
+                    max_length=self.settings.rerank_max_length, return_tensors="pt",
                 )
                 inputs = {name: value.to(self.settings.rerank_device) for name, value in inputs.items()}
                 with self.torch.inference_mode():
                     logits = self.model(**inputs, return_dict=True).logits
-                scores.extend(logits.view(-1).float().cpu().tolist())
+                logits = logits.view(-1).float().cpu().double()
+                bounds = self.torch.finfo(self.torch.float64)
+                scores.extend(self.torch.sigmoid(logits).clamp(min=bounds.tiny, max=1.0 - bounds.eps).tolist())
             return scores
