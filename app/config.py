@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     langfuse_secret_key: str = ""
     chunk_size: int = Field(default=800, ge=100, le=3000)
     chunk_overlap: int = Field(default=120, ge=0, le=500)
+    es_analyzer: Literal["cjk", "ik_max_word", "ik_smart"] = "cjk"
+    rerank_score_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
+    vector_score_threshold: float = Field(default=0.0, ge=-1.0, le=1.0)
+    max_chunks_per_document: int = Field(default=0, ge=0, le=20)
+    evaluation_concurrency: int = Field(default=4, ge=1, le=20)
     candidate_count: int = Field(default=30, ge=5, le=200)
     result_count: int = Field(default=5, ge=1, le=20)
     keyword_weight: float = Field(default=0.55, ge=0, le=1)

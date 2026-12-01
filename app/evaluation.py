@@ -15,16 +15,17 @@ from app.stores.local import atomic_json, run_in_thread
 logger = logging.getLogger("knowledge")
 
 
-SAMPLE_PATH = Path(__file__).resolve().parent.parent / "sample_data" / "demo.json"
+SAMPLE_PATH = Path(__file__).resolve().parent.parent / "sample_data"
+SAMPLE_FILES = {"demo": "demo.json", "hard": "benchmark_hard.json"}
 
 
-def demo_documents():
-    return json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
+def demo_documents(dataset="demo"):
+    return json.loads((SAMPLE_PATH / SAMPLE_FILES[dataset]).read_text(encoding="utf-8"))
 
 
-def demo_cases():
+def demo_cases(dataset="demo"):
     cases = []
-    for document in demo_documents():
+    for document in demo_documents(dataset):
         for index, question in enumerate(document["questions"], start=1):
             cases.append(GoldenCase(
                 id=f"{document['id']}-{index:02d}", question=question,
@@ -35,6 +36,7 @@ def demo_cases():
 
 class EvaluationService:
     def __init__(self, settings, store, retriever, models):
+        self.settings = settings
         self.store = store
         self.retriever = retriever
         self.models = models
@@ -48,8 +50,8 @@ class EvaluationService:
         self.start_lock = asyncio.Lock()
 
     def cases(self, dataset: str):
-        if dataset == "demo":
-            return demo_cases()
+        if dataset in SAMPLE_FILES:
+            return demo_cases(dataset)
         if not self.business_path.exists():
             return []
         return [GoldenCase.model_validate_json(line) for line in self.business_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -58,6 +60,7 @@ class EvaluationService:
         business = self.cases("business")
         return [
             {"id": "demo", "name": "模拟业务数据", "count": len(demo_cases()), "source": "synthetic"},
+            {"id": "hard", "name": "挑战评估集", "count": len(demo_cases("hard")), "source": "synthetic"},
             {"id": "business", "name": "真实业务数据", "count": len(business), "source": "business"},
         ]
 
@@ -96,12 +99,21 @@ class EvaluationService:
         async with self.start_lock:
             if any(item["status"] in {"queued", "running"} for item in self.running.values()):
                 raise ValueError("已有评估任务正在运行")
-            cases = self.cases(request.dataset)
+            cases = await run_in_thread(self.cases, request.dataset)
             if not cases:
                 raise ValueError("该评估集没有问题，请先导入")
             ids = {document_id for case in cases for document_id in case.relevant_document_ids}
-            documents = await asyncio.gather(*(self.store.get_document(document_id) for document_id in sorted(ids)))
-            missing = [document_id for document_id, document in zip(sorted(ids), documents, strict=True) if document is None]
+            if request.dataset == "hard":
+                samples = await run_in_thread(demo_documents, "hard")
+                ids.update(item["id"] for item in samples)
+            ordered = sorted(ids)
+            missing = []
+            for start in range(0, len(ordered), self.settings.evaluation_concurrency):
+                batch = ordered[start:start + self.settings.evaluation_concurrency]
+                documents = await asyncio.gather(*(self.store.get_document(document_id) for document_id in batch))
+                missing.extend(document_id for document_id, document in zip(batch, documents, strict=True) if document is None)
+                if len(missing) >= 10:
+                    break
             if missing:
                 raise ValueError(f"评估集引用的文档尚未入库：{', '.join(missing[:10])}")
             serialized = "\n".join(case.model_dump_json() for case in cases)
@@ -116,31 +128,47 @@ class EvaluationService:
             self.tasks[run_id] = asyncio.create_task(self._run(run, cases))
             return dict(run)
 
+    async def _evaluate_case(self, case, run, semaphore):
+        async with semaphore:
+            started = time.perf_counter()
+            hits = await self.retriever.search(case.question, run["strategy"], run["rerank"], run["top_k"])
+            latency = (time.perf_counter() - started) * 1000
+            retrieved = [hit.chunk.document_id for hit in hits]
+            relevant = set(case.relevant_document_ids)
+            ranks = {}
+            for rank, document_id in enumerate(retrieved, start=1):
+                if document_id in relevant:
+                    ranks.setdefault(document_id, rank)
+            dcg = sum(1 / math.log2(rank + 1) for rank in ranks.values())
+            ideal = sum(1 / math.log2(rank + 1) for rank in range(1, min(len(relevant), run["top_k"]) + 1))
+            run["completed"] += 1
+            return {
+                "id": case.id, "question": case.question, "hit": bool(ranks),
+                "recall": len(ranks) / len(relevant), "reciprocal_rank": 1 / min(ranks.values()) if ranks else 0,
+                "ndcg": dcg / ideal, "latency_ms": round(latency, 2), "retrieved_document_ids": retrieved,
+                "relevant_document_ids": case.relevant_document_ids,
+            }
+
     async def _run(self, run, cases):
         run["status"] = "running"
-        rows = []
+        semaphore = asyncio.Semaphore(self.settings.evaluation_concurrency)
+        tasks = [asyncio.create_task(self._evaluate_case(case, run, semaphore)) for case in cases]
         try:
-            for case in cases:
-                started = time.perf_counter()
-                hits = await self.retriever.search(case.question, run["strategy"], run["rerank"], run["top_k"])
-                latency = (time.perf_counter() - started) * 1000
-                retrieved = [hit.chunk.document_id for hit in hits]
-                relevant = set(case.relevant_document_ids)
-                found = relevant.intersection(retrieved)
-                first_rank = next((index for index, document_id in enumerate(retrieved, start=1) if document_id in relevant), None)
-                rows.append({
-                    "id": case.id, "question": case.question, "hit": bool(found),
-                    "recall": len(found) / len(relevant), "reciprocal_rank": 1 / first_rank if first_rank else 0,
-                    "latency_ms": round(latency, 2), "retrieved_document_ids": retrieved,
-                    "relevant_document_ids": case.relevant_document_ids,
-                })
-                run["completed"] = len(rows)
+            try:
+                rows = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
             count = len(rows)
             latencies = sorted(row["latency_ms"] for row in rows)
             run["metrics"] = {
                 "hit_rate": sum(row["hit"] for row in rows) / count,
                 "recall": sum(row["recall"] for row in rows) / count,
                 "mrr": sum(row["reciprocal_rank"] for row in rows) / count,
+                "ndcg": sum(row["ndcg"] for row in rows) / count,
+                "avg_latency_ms": sum(latencies) / count,
                 "p95_latency_ms": latencies[math.ceil(count * 0.95) - 1],
             }
             run["results"] = rows
@@ -153,7 +181,7 @@ class EvaluationService:
                 for name, value in run["metrics"].items():
                     client.create_score(trace_id=span.trace_id, name=name, value=value)
                 span.end()
-                client.flush()
+                await asyncio.to_thread(client.flush)
             run["status"] = "completed"
         except asyncio.CancelledError:
             run["status"] = "cancelled"

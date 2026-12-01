@@ -1,5 +1,6 @@
 import asyncio
 import math
+from contextlib import aclosing
 
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -52,6 +53,7 @@ class ModelServices:
                 max_tokens=1024,
                 timeout=120,
                 max_retries=0,
+                stream_usage=True,
                 extra_body=profile.extra_body,
             )
             self._chat_clients[profile.id] = (signature, client)
@@ -163,6 +165,15 @@ class ModelServices:
         if not isinstance(message.content, str) or not message.content.strip():
             raise ValueError("模型没有返回有效文本")
         return message.content.strip(), message.usage_metadata or {}
+
+    async def stream_complete(self, system: str, human: str, session_id: str, profile: ModelProfile):
+        messages = [SystemMessage(content=system), HumanMessage(content=human)]
+        with tracing_context(enabled=False):
+            stream = self.chat(profile).astream(messages, config=self.callbacks(session_id))
+            async with aclosing(stream):
+                async for chunk in stream:
+                    if chunk.text or chunk.usage_metadata:
+                        yield chunk.text, chunk.usage_metadata
 
     async def close(self):
         await self._rerank_client.aclose()

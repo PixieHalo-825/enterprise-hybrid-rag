@@ -59,8 +59,11 @@
           </div>
         </div>
         <div class="chat-layout">
+          <aside class="session-panel" aria-label="历史会话">
+            <details open><summary>历史会话</summary><div id="session-list" class="session-list">暂无历史会话</div></details>
+          </aside>
           <div class="conversation-panel">
-            <div class="conversation-scroll" id="conversation-scroll" aria-live="polite">
+            <div class="conversation-scroll" id="conversation-scroll">
               <div class="welcome" id="chat-empty">
                 <div class="welcome-mark"><svg class="icon"><use href="#icon-spark"></use></svg></div>
                 <div class="welcome-kicker">YOUR KNOWLEDGE, CLEARER</div>
@@ -78,8 +81,9 @@
               <div class="composer">
                 <label class="sr-only" for="question-input">输入问题</label>
                 <textarea id="question-input" rows="2" maxlength="4000" placeholder="输入问题，向知识库提问…"></textarea>
-                <div class="composer-bottom"><span>Enter 发送 · Shift + Enter 换行</span><button class="send-button" id="send-button" aria-label="发送问题"><svg class="icon"><use href="#icon-arrow"></use></svg></button></div>
+                <div class="composer-bottom"><span>Enter 发送 · Shift + Enter 换行</span><div class="composer-actions"><button type="button" class="button secondary stop-chat" id="stop-chat" hidden>停止生成</button><button class="send-button" id="send-button" aria-label="发送问题"><svg class="icon"><use href="#icon-arrow"></use></svg></button></div></div>
               </div>
+              <p id="chat-stage" class="chat-stage" role="status"></p>
               <p class="composer-note">回答由模型生成，请结合原文核实重要信息。</p>
             </form>
           </div>
@@ -94,8 +98,8 @@
       <section class="view page-view" id="view-documents" aria-labelledby="documents-title">
         <div class="page-heading">
           <div><div class="eyebrow">KNOWLEDGE LIBRARY</div><h1 id="documents-title">知识库</h1><p>管理用于检索和问答的文档。</p></div>
-          <div class="heading-actions"><button class="button secondary" id="load-demo">载入演示资料</button><button class="button primary" id="upload-button"><svg class="icon"><use href="#icon-upload"></use></svg>上传文档</button></div>
-          <input type="file" id="document-file" accept=".pdf,.txt,.md" multiple hidden>
+          <div class="heading-actions"><button class="button secondary" id="load-demo" data-sample="demo">载入演示资料</button><button class="button secondary" id="load-hard" data-sample="hard">载入挑战资料</button><button class="button primary" id="upload-button"><svg class="icon"><use href="#icon-upload"></use></svg>上传文档</button></div>
+          <input type="file" id="document-file" accept=".pdf,.txt,.md,.docx,.xlsx" multiple hidden>
         </div>
         <div class="summary-strip">
           <div class="summary-item"><span class="summary-icon"><svg class="icon"><use href="#icon-file"></use></svg></span><div><span>已收录文档</span><strong id="stat-documents">—</strong></div></div>
@@ -103,7 +107,7 @@
           <div class="summary-item"><span class="summary-icon pale"><svg class="icon"><use href="#icon-shield"></use></svg></span><div><span>存储方式</span><strong class="summary-text" id="stat-mode">—</strong></div></div>
         </div>
         <div class="content-card document-card">
-          <div class="card-heading"><div><h2>文档列表</h2><p>支持 PDF、TXT、Markdown，文本需使用 UTF-8。</p></div><label class="search-box"><svg class="icon"><use href="#icon-search"></use></svg><input id="document-filter" placeholder="搜索文档名称" aria-label="搜索文档名称"></label></div>
+          <div class="card-heading"><div><h2>文档列表</h2><p>支持 PDF、Word（.docx）、Excel（.xlsx）、TXT、Markdown，纯文本需使用 UTF-8。</p></div><label class="search-box"><svg class="icon"><use href="#icon-search"></use></svg><input id="document-filter" placeholder="搜索文档名称" aria-label="搜索文档名称"></label></div>
           <div class="table-scroll"><table><thead><tr><th>文档名称</th><th>页数 / 片段</th><th>添加时间</th><th class="right">操作</th></tr></thead><tbody id="document-rows"></tbody></table></div>
           <div class="table-empty" id="documents-empty" hidden><span class="empty-icon"><svg class="icon"><use href="#icon-folder"></use></svg></span><strong>暂无文档</strong><p>上传文档或载入演示资料后开始提问。</p></div>
           <div class="table-footer"><span id="documents-footer">当前页 0 份文档</span><div class="pagination"><button id="documents-previous" type="button" disabled>上一页</button><button id="documents-next" type="button" disabled>下一页</button></div></div>
@@ -132,7 +136,7 @@
             <div class="content-card evaluation-setup">
               <div class="card-heading"><div><h2>新建评估</h2><p>选择评估集和检索策略。</p></div><span class="small-tag">文档级指标</span></div>
               <div class="form-grid">
-                <label>评估集<select id="eval-dataset"><option value="demo">模拟业务数据 · 60 题</option><option value="business">真实业务数据 · 0 题</option></select></label>
+                <label>评估集<select id="eval-dataset"><option value="demo">模拟业务数据 · 60 题</option><option value="hard">挑战评估集</option><option value="business">真实业务数据 · 0 题</option></select></label>
                 <label>检索策略<select id="eval-strategy"><option value="hybrid">混合检索</option><option value="keyword">仅关键词（BM25）</option><option value="vector">仅向量</option></select></label>
                 <label>结果数量<select id="eval-top-k"><option value="5">Top 5</option><option value="3">Top 3</option><option value="10">Top 10</option><option value="20">Top 20</option></select></label>
                 <label class="check-label"><input type="checkbox" id="eval-rerank" checked><span>使用 BGE 重排序</span></label>
@@ -145,9 +149,15 @@
               <div class="metric-card"><span>Hit Rate</span><strong id="metric-hit">—</strong><small>至少命中一个相关文档</small></div>
               <div class="metric-card"><span>Recall</span><strong id="metric-recall">—</strong><small>相关文档召回比例</small></div>
               <div class="metric-card"><span>MRR</span><strong id="metric-mrr">—</strong><small>首个相关结果的排序</small></div>
+              <div class="metric-card"><span>NDCG@K</span><strong id="metric-ndcg">—</strong><small>越靠前找到相关资料，分数越高</small></div>
+              <div class="metric-card"><span>平均耗时</span><strong id="metric-avg-latency">—</strong><small>各问题的平均检索与重排耗时</small></div>
               <div class="metric-card"><span>P95 耗时</span><strong id="metric-latency">—</strong><small>检索与重排耗时</small></div>
             </div>
             <div class="content-card run-card"><div class="card-heading"><div><h2>评估记录</h2><p>选择记录查看对应指标。</p></div><span class="small-tag" id="run-count">0 次</span></div><div id="run-list" class="run-list"><div class="run-empty">还没有评估记录</div></div></div>
+            <div class="content-card run-card">
+              <div class="card-heading"><div><h2>策略对比</h2><p id="comparison-result">用同一评估集与 Top K 运行至少两种策略后显示对比。</p></div></div>
+              <div class="table-scroll" id="comparison-table" hidden><table class="case-table comparison-table"><thead><tr><th>策略</th><th>命中率</th><th>召回率</th><th>MRR</th><th>NDCG@K</th><th>平均耗时</th><th>P95</th></tr></thead><tbody id="comparison-rows"></tbody></table></div>
+            </div>
             <div class="content-card case-card" id="case-card" hidden>
               <div class="card-heading"><div><h2>问题明细</h2><p>查看相关文档标注与实际检索结果。</p></div><label class="case-filter">筛选<select id="case-filter"><option value="all">全部问题</option><option value="missed">未完全召回</option></select></label></div>
               <div class="table-scroll"><table class="case-table"><thead><tr><th>问题</th><th>相关文档与检索结果</th><th>召回</th><th>耗时</th></tr></thead><tbody id="case-rows"></tbody></table></div>
@@ -155,7 +165,7 @@
             </div>
           </div>
           <aside class="evaluation-aside">
-            <div class="content-card info-card"><div class="info-icon"><svg class="icon"><use href="#icon-chart"></use></svg></div><h2>如何比较效果</h2><p>使用相同评估集和 Top K，分别运行基线与目标策略。文档库发生变化也会影响结果。</p><div class="comparison" id="comparison-result">完成两次可比较的评估后显示差异。</div></div>
+            <div class="content-card info-card"><div class="info-icon"><svg class="icon"><use href="#icon-chart"></use></svg></div><h2>如何比较效果</h2><p>使用相同评估集和 Top K，分别运行基线与目标策略。文档库发生变化也会影响结果。</p></div>
             <details class="content-card format-card"><summary>业务评估集格式 <svg class="icon"><use href="#icon-chevron"></use></svg></summary><p>上传 UTF-8 编码的 JSONL，每行一个问题。相关文档编号可在知识库中查看。</p><pre>{"id":"q-001","question":"问题","relevant_document_ids":["doc-编号"],"source":"business"}</pre></details>
           </aside>
         </div>
@@ -202,6 +212,8 @@
       <div class="model-dialog-actions"><button class="button secondary" id="cancel-embedding" type="button">取消</button><button class="button primary" id="save-embedding" type="submit">保存模型</button></div>
     </form>
   </dialog>
+  <script defer src="/vendor/marked-18.4.0.umd.js"></script>
+  <script defer src="/vendor/dompurify-3.5.0.min.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

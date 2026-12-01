@@ -1,21 +1,23 @@
 import asyncio
 import hmac
+import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import FastAPI, File, Query, Request, UploadFile
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from openai import APIError
 
 from app import SERVICE_ID
 from app.config import get_settings
 from app.conversation import ConversationService
-from app.domain import ChatRequest, EvaluationRequest, SearchRequest
+from app.domain import SESSION_ID_PATTERN, ChatRequest, EvaluationRequest, SearchRequest
 from app.embedding_manager import EmbeddingManager, create_store
 from app.embedding_registry import EmbeddingProfileInput, EmbeddingRegistry
 from app.evaluation import EvaluationService, demo_documents
@@ -240,17 +242,17 @@ async def upload_document(request: Request, file: Annotated[UploadFile, File()])
 
 
 @app.post("/api/demo/load")
-async def load_demo(request: Request):
+async def load_demo(request: Request, dataset: Literal["demo", "hard"] = "demo"):
     manager = request.app.state.embedding_manager
     async with manager.mutation_lock, manager.access.read():
-        return await _load_demo(request)
+        return await _load_demo(request, dataset)
 
 
-async def _load_demo(request: Request):
+async def _load_demo(request: Request, dataset: str):
     active_settings = request.app.state.models.settings
     pending = []
     skipped = []
-    for item in demo_documents():
+    for item in await run_in_thread(demo_documents, dataset):
         if await request.app.state.store.get_document(item["id"]):
             skipped.append(item["id"])
             continue
@@ -303,24 +305,67 @@ async def chat(request: Request, body: ChatRequest):
         return await request.app.state.conversation.ask(body.session_id, body.question, body.model_id)
 
 
+@app.post("/api/chat/stream")
+async def chat_stream(request: Request, body: ChatRequest):
+    def encode(event, payload):
+        return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    async def events():
+        try:
+            async with request.app.state.embedding_manager.access.read():
+                stream = request.app.state.conversation.ask_stream(body.session_id, body.question, body.model_id)
+                async with aclosing(stream):
+                    async for event, payload in stream:
+                        yield encode(event, payload)
+        except ValueError as exc:
+            yield encode("error", {"detail": str(exc)})
+        except KeyError:
+            yield encode("error", {"detail": "指定的对话模型不存在"})
+        except (httpx.HTTPError, APIError) as exc:
+            logger.warning("流式问答的模型服务调用失败：%s", type(exc).__name__)
+            yield encode("error", {"detail": "模型服务连接或响应异常，请检查模型配置"})
+        except Exception:
+            logger.exception("流式问答失败")
+            yield encode("error", {"detail": "问答处理失败，请查看服务日志"})
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+    })
+
+
+SessionId = Annotated[str, PathParam(pattern=SESSION_ID_PATTERN)]
+
+
+@app.get("/api/sessions")
+async def list_sessions(request: Request):
+    async with request.app.state.embedding_manager.access.read():
+        return {"items": await request.app.state.memory.list_sessions()}
+
+
 @app.get("/api/sessions/{session_id}")
-async def session_history(request: Request, session_id: str):
-    if len(session_id) < 8 or len(session_id) > 80 or not session_id.replace("-", "").isalnum():
-        raise ValueError("会话编号无效")
+async def session_history(request: Request, session_id: SessionId):
     async with request.app.state.embedding_manager.access.read():
         return {"turns": await request.app.state.memory.history(session_id)}
 
 
+@app.delete("/api/sessions/{session_id}")
+async def delete_session(request: Request, session_id: SessionId):
+    async with request.app.state.embedding_manager.access.read():
+        await request.app.state.conversation.delete_session(session_id)
+    return {"deleted": session_id}
+
+
 @app.get("/api/evaluations/datasets")
 async def datasets(request: Request):
-    return {"items": request.app.state.evaluation.datasets()}
+    return {"items": await run_in_thread(request.app.state.evaluation.datasets)}
 
 
 @app.get("/api/evaluations/datasets/{dataset}")
 async def dataset_contents(request: Request, dataset: str):
-    if dataset not in {"demo", "business"}:
+    if dataset not in {"demo", "hard", "business"}:
         raise ValueError("评估集不存在")
-    return {"items": [case.model_dump() for case in request.app.state.evaluation.cases(dataset)]}
+    cases = await run_in_thread(request.app.state.evaluation.cases, dataset)
+    return {"items": [case.model_dump() for case in cases]}
 
 
 @app.post("/api/evaluations/datasets/business")

@@ -42,40 +42,62 @@ class EnterpriseStore:
         self.originals_dir.mkdir(parents=True, exist_ok=True)
         self.lock = asyncio.Lock()
 
+    @property
+    def keyword_fields(self):
+        return (self.settings.es_analyzer, "standard")
+
+    def _text_mapping(self, current=None):
+        analyzers = {name: {"type": "text", "analyzer": name} for name in self.keyword_fields}
+        current = current or {"type": "text", "analyzer": "standard"}
+        return {**current, "fields": {**current.get("fields", {}), **analyzers}}
+
     async def initialize(self):
         await self.es.info()
-        expected = {"embedding_model": self.settings.embedding_model,
+        identity = {"embedding_model": self.settings.embedding_model,
                     "embedding_dimensions": self.settings.embedding_dimensions,
                     "embedding_endpoint_hash": self.settings.embedding_endpoint_hash()}
-        document_exists = await self.es.indices.exists(index=self.document_index)
-        chunk_exists = await self.es.indices.exists(index=self.chunk_index)
-        if self.require_existing and not (document_exists and chunk_exists):
+        expected = {**identity, "keyword_schema": 2, "keyword_analyzer": self.settings.es_analyzer}
+        layouts = {
+            self.document_index: {"id": {"type": "keyword"}, "filename": self._text_mapping(),
+                                  "created_at": {"type": "date"}, "embedding_model": {"type": "keyword"},
+                                  "embedding_endpoint_hash": {"type": "keyword"}},
+            self.chunk_index: {"id": {"type": "keyword"}, "document_id": {"type": "keyword"},
+                               "filename": self._text_mapping(), "text": self._text_mapping(),
+                               "page": {"type": "integer"}, "page_end": {"type": "integer"},
+                               "ordinal": {"type": "integer"}, "embedding": {
+                                   "type": "dense_vector", "dims": self.settings.embedding_dimensions,
+                                   "index": True, "similarity": "cosine",
+                               }},
+        }
+        exists = {index: await self.es.indices.exists(index=index) for index in layouts}
+        if self.require_existing and not all(exists.values()):
             raise ValueError("当前 Elasticsearch 向量索引不完整，请检查索引数据")
-        if not document_exists:
-            await self.es.indices.create(index=self.document_index, body={"settings": chinese_analysis(), "mappings": {"_meta": expected, "properties": {
-                "id": {"type": "keyword"}, "filename": {"type": "text", "analyzer": "finance_text"},
-                "created_at": {"type": "date"}, "embedding_model": {"type": "keyword"},
-                "embedding_endpoint_hash": {"type": "keyword"},
-            }}})
-        if not chunk_exists:
-            await self.es.indices.create(index=self.chunk_index, body={
-                "settings": chinese_analysis(),
-                "mappings": {"_meta": expected, "properties": {
-                    "id": {"type": "keyword"}, "document_id": {"type": "keyword"},
-                    "filename": {"type": "text", "analyzer": "finance_text"},
-                    "text": {"type": "text", "analyzer": "finance_text"},
-                    "page": {"type": "integer"}, "ordinal": {"type": "integer"},
-                    "embedding": {"type": "dense_vector", "dims": self.settings.embedding_dimensions,
-                                  "index": True, "similarity": "cosine"},
-                }},
-            })
-        for index in (self.document_index, self.chunk_index):
+        for index, found in exists.items():
+            if not found:
+                continue
             mapping = await self.es.indices.get_mapping(index=index)
-            properties = mapping[index]["mappings"]
-            if properties.get("_meta") != expected:
+            mapped = mapping[index]["mappings"]
+            meta = mapped.get("_meta", {})
+            if any(meta.get(key) != value for key, value in identity.items()):
                 raise ValueError("Elasticsearch 索引的向量模型、维度或服务地址与当前配置不一致，请重新建立索引")
-            if index == self.chunk_index and properties["properties"]["embedding"]["dims"] != self.settings.embedding_dimensions:
+            if index == self.chunk_index and mapped["properties"]["embedding"]["dims"] != self.settings.embedding_dimensions:
                 raise ValueError("Elasticsearch 索引向量维度与当前配置不一致，请重新建立索引")
+            if meta != expected:
+                fields = {name: self._text_mapping(mapped["properties"][name])
+                          for name in ("filename", "text") if name in layouts[index]}
+                if index == self.chunk_index:
+                    fields["page_end"] = layouts[index]["page_end"]
+                if any(set(self.keyword_fields) - mapped["properties"][name].get("fields", {}).keys()
+                       for name in fields if name != "page_end") or meta.get("keyword_schema") != 2:
+                    await self.es.indices.put_mapping(index=index, properties=fields)
+                    # 刷新新增多字段的倒排索引。已保存的向量保持不变。
+                    updated = await self.es.options(request_timeout=None).update_by_query(index=index, refresh=True)
+                    if updated.get("timed_out") or updated.get("failures"):
+                        raise ValueError("Elasticsearch 关键词索引更新未完成")
+                await self.es.indices.put_mapping(index=index, meta=expected)
+        for index, found in exists.items():
+            if not found:
+                await self.es.indices.create(index=index, mappings={"_meta": expected, "properties": layouts[index]})
 
     async def add_document(self, document: Document, chunks: list[Chunk], vectors, original: bytes | None):
         async with self.lock:
@@ -133,7 +155,9 @@ class EnterpriseStore:
         query = query.strip()
         condition = {"match_all": {}}
         if query:
-            condition = {"bool": {"should": [{"term": {"id": query}}, {"match": {"filename": query}}], "minimum_should_match": 1}}
+            fields = [f"filename.{name}" for name in self.keyword_fields]
+            condition = {"bool": {"should": [{"term": {"id": query}},
+                                             {"multi_match": {"query": query, "fields": fields}}], "minimum_should_match": 1}}
         body = {"size": limit + 1, "query": condition, "sort": [{"created_at": "desc"}, {"id": "asc"}]}
         if cursor:
             body["search_after"] = decode_cursor(cursor)
@@ -185,7 +209,10 @@ class EnterpriseStore:
     async def keyword_search(self, query: str, limit: int):
         result = await self.es.search(index=self.chunk_index, body={
             "size": limit, "_source": {"excludes": ["embedding"]},
-            "query": {"multi_match": {"query": query, "fields": ["filename^2", "text"]}},
+            "query": {"multi_match": {"query": query, "fields": [
+                *(f"filename.{name}^2" for name in self.keyword_fields),
+                *(f"text.{name}" for name in self.keyword_fields),
+            ]}},
         })
         return self._hits(result)
 
@@ -195,7 +222,10 @@ class EnterpriseStore:
             "knn": {"field": "embedding", "query_vector": vector, "k": limit,
                     "num_candidates": min(1000, max(100, limit * 5))},
         })
-        return self._hits(result)
+        hits = self._hits(result)
+        for hit in hits:
+            hit.score = 2 * hit.score - 1
+        return hits
 
     async def close(self):
         await self.es.close()

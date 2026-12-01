@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from uuid import uuid4
 
+import jieba
 import numpy as np
 
 from app.config import Settings
@@ -18,21 +19,29 @@ from app.pagination import decode_cursor, encode_cursor
 logger = logging.getLogger("knowledge")
 
 
+KEYWORD_INDEX_VERSION = 2
+STOP_WORDS = frozenset(["的", "了", "在", "与", "有", "是", "为", "和", "或", "对", "请", "问", "a", "an", "the", "of", "and", "to", "for", "in", "is"])
+
+
 def tokenize(text: str) -> list[str]:
-    result = []
-    for part in re.findall(r"[\u4e00-\u9fff]+|[a-zA-Z0-9]+", text.lower()):
-        if "\u4e00" <= part[0] <= "\u9fff":
-            if len(part) == 1:
-                result.append(part)
-            for size in range(2, min(4, len(part)) + 1):
-                result.extend(part[i:i + size] for i in range(len(part) - size + 1))
-        else:
-            result.append(part)
-    return result
+    tokens = []
+    for part in re.findall(r"[\u3400-\u9fff]+|[a-z0-9]+", text.lower()):
+        if "\u3400" <= part[0] <= "\u9fff":
+            tokens.extend(word for word in jieba.cut_for_search(part) if word not in STOP_WORDS)
+        elif part not in STOP_WORDS:
+            tokens.append(part)
+    return tokens
 
 
 def token_hash(token: str) -> str:
     return hashlib.blake2b(token.encode("utf-8"), digest_size=8).hexdigest()
+
+
+def keyword_index(chunks: list[Chunk]):
+    return {
+        chunk.id: dict(Counter(token_hash(token) for token in tokenize(f"{chunk.filename} {chunk.text}")))
+        for chunk in chunks
+    }
 
 
 def atomic_json(path: Path, payload):
@@ -97,11 +106,16 @@ class LocalStore:
                     or document.embedding_endpoint_hash != self.settings.embedding_endpoint_hash()):
                 raise ValueError("已有文档的向量模型、维度或服务地址与当前配置不一致，请重新建立索引")
             chunks = [Chunk.model_validate(item) for item in payload["chunks"]]
-            index = json.loads((self.hash_dir / f"{document.id}.json").read_text(encoding="utf-8"))
+            index_path = self.hash_dir / f"{document.id}.json"
+            index = json.loads(index_path.read_text(encoding="utf-8"))
             vectors = np.load(self.vectors_dir / f"{document.id}.npy", allow_pickle=False)
             if vectors.shape != (len(chunks), self.settings.embedding_dimensions):
                 raise ValueError(f"文档 {document.id} 的向量数据不完整")
-            self._add_memory(document, chunks, vectors, index)
+            if index.get("version") != KEYWORD_INDEX_VERSION:
+                # 仅重建关键词倒排，不改变已生成的向量。
+                index = {"version": KEYWORD_INDEX_VERSION, "postings": keyword_index(chunks)}
+                atomic_json(index_path, index)
+            self._add_memory(document, chunks, vectors, index["postings"])
         self._rebuild_matrix()
 
     def _add_memory(self, document, chunks, vectors, index):
@@ -160,10 +174,7 @@ class LocalStore:
             raise ValueError("文档分块与向量数量不一致")
         if not np.isfinite(matrix).all() or np.any(np.linalg.norm(matrix, axis=1) == 0):
             raise ValueError("文档向量无效")
-        index = {
-            chunk.id: dict(Counter(token_hash(token) for token in tokenize(f"{chunk.filename} {chunk.text}")))
-            for chunk in chunks
-        }
+        index = keyword_index(chunks)
         vector_path = self.vectors_dir / f"{document.id}.npy"
         original_path = self.originals_dir / document.id
         index_path = self.hash_dir / f"{document.id}.json"
@@ -182,7 +193,7 @@ class LocalStore:
         os.replace(temporary, vector_path)
         if original is not None:
             atomic_bytes(original_path, original)
-        atomic_json(index_path, index)
+        atomic_json(index_path, {"version": KEYWORD_INDEX_VERSION, "postings": index})
         atomic_json(document_path, {
             "document": document.model_dump(), "chunks": [chunk.model_dump() for chunk in chunks],
         })
@@ -217,7 +228,7 @@ class LocalStore:
         if document_id not in self.documents:
             raise KeyError(document_id)
         chunks = [self.chunks[chunk_id] for chunk_id in self.document_chunks[document_id]]
-        index = {chunk.id: dict(Counter(token_hash(t) for t in tokenize(f"{chunk.filename} {chunk.text}"))) for chunk in chunks}
+        index = keyword_index(chunks)
         for path in (self.documents_dir / f"{document_id}.json", self.hash_dir / f"{document_id}.json", self.vectors_dir / f"{document_id}.npy", self.originals_dir / document_id):
             path.unlink(missing_ok=True)
         self._remove_memory(document_id, chunks, index)

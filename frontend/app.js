@@ -24,7 +24,10 @@ const state = {
   embeddingSwitch: { status: "idle" },
   embeddingPollTimer: null,
   rerankInitialized: false,
-  busy: false,
+  chatController: null,
+  historyLoading: false,
+  sessions: [],
+  sessionsRequest: 0,
   pollTimer: null,
 };
 localStorage.setItem("knowledge-session", state.session);
@@ -45,7 +48,7 @@ function authDialog() {
   $("#access-key").focus();
 }
 
-async function api(path, options = {}) {
+async function apiResponse(path, options = {}) {
   const headers = new Headers(options.headers || {});
   if (state.accessKey) headers.set("X-Access-Key", state.accessKey);
   if (options.body && !(options.body instanceof FormData) && typeof options.body !== "string") {
@@ -67,7 +70,11 @@ async function api(path, options = {}) {
     } catch { /* 响应不是 JSON 时保留状态码。 */ }
     throw new Error(detail);
   }
-  return response.json();
+  return response;
+}
+
+async function api(path, options = {}) {
+  return (await apiResponse(path, options)).json();
 }
 
 function icon(name) {
@@ -135,7 +142,9 @@ function renderSources(sources) {
     name.textContent = source.filename;
     const meta = document.createElement("span");
     meta.className = "source-page";
-    meta.textContent = `第 ${source.page} 页${ranks.length ? " · " + ranks.join(" / ") : ""}`;
+    const position = source.filename.toLowerCase().endsWith(".xlsx") ? `工作表 ${source.page}`
+      : `第 ${source.page}${source.page_end ? `–${source.page_end}` : ""} 页`;
+    meta.textContent = `${position}${ranks.length ? " · " + ranks.join(" / ") : ""}`;
     name.append(meta);
     card.querySelector(".source-excerpt").textContent = source.text;
     container.append(card);
@@ -155,7 +164,8 @@ function addMessage(role, text, sources = [], loading = false, model = null) {
   element.querySelector(".message-avatar").textContent = role === "user" ? "我" : "知";
   element.querySelector(".message-label").textContent = role === "user" ? "你" : model ? `知识助手 · ${model.name}` : "知识助手";
   const content = element.querySelector(".message-text");
-  content.textContent = text;
+  if (role === "assistant" && !loading) renderAnswer(content, text, sources);
+  else content.textContent = text;
   if (loading) content.classList.add("message-loading");
   $("#messages").append(element);
   if (role === "assistant" && sources.length) addSourcesAction(element, sources);
@@ -175,44 +185,246 @@ function addSourcesAction(element, sources) {
   element.querySelector(".message-body").append(action);
 }
 
-async function loadHistory() {
-  const response = await api(`/api/sessions/${encodeURIComponent(state.session)}`);
-  $("#messages").replaceChildren();
-  $("#chat-empty").hidden = response.turns.length > 0;
-  for (const turn of response.turns) {
-    addMessage("user", turn.question);
-    addMessage("assistant", turn.answer, turn.sources || [], false, turn.model);
+const answerTags = ["p", "br", "hr", "strong", "em", "del", "blockquote", "ul", "ol", "li", "h1", "h2",
+  "h3", "h4", "h5", "h6", "pre", "code", "table", "thead", "tbody", "tr", "th", "td", "a"];
+
+function renderAnswer(content, text, sources) {
+  const fragment = window.DOMPurify.sanitize(window.marked.parse(text), {
+    ALLOWED_TAGS: answerTags, ALLOWED_ATTR: ["href", "title", "start"],
+    ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, RETURN_DOM_FRAGMENT: true,
+  });
+  const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) {
+    if (!walker.currentNode.parentElement?.closest("pre, code, a")) nodes.push(walker.currentNode);
   }
-  const latest = response.turns.at(-1);
-  renderSources(latest?.sources || []);
+  for (const node of nodes) {
+    const value = node.textContent;
+    const replacement = document.createDocumentFragment();
+    let end = 0;
+    for (const match of value.matchAll(/\[(\d{1,9})\]/g)) {
+      const citation = Number(match[1]);
+      if (citation < 1 || citation > sources.length) continue;
+      replacement.append(value.slice(end, match.index));
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "citation-button";
+      button.textContent = match[0];
+      button.setAttribute("aria-label", `定位资料 ${citation}`);
+      button.addEventListener("click", () => {
+        renderSources(sources);
+        const card = $("#source-list").children[citation - 1];
+        card.classList.add("source-highlight");
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+      replacement.append(button);
+      end = match.index + match[0].length;
+    }
+    if (end) {
+      replacement.append(value.slice(end));
+      node.replaceWith(replacement);
+    }
+  }
+  content.classList.add("markdown-answer");
+  content.replaceChildren(fragment);
+}
+
+function chatLocked() { return Boolean(state.chatController || state.historyLoading); }
+
+function updateChatControls() {
+  $("#send-button").disabled = chatLocked();
+  $("#new-chat").disabled = chatLocked();
+  $("#stop-chat").hidden = !state.chatController;
+  $("#stop-chat").disabled = Boolean(state.chatController?.signal.aborted);
+  $$("#session-list button").forEach((button) => { button.disabled = chatLocked(); });
+}
+
+function renderSessions() {
+  const list = $("#session-list");
+  list.replaceChildren();
+  if (!state.sessions.length) list.textContent = "暂无历史会话";
+  for (const session of state.sessions) {
+    const row = document.createElement("div");
+    row.className = "session-row";
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "session-open";
+    if (state.session === session.id) open.setAttribute("aria-current", "true");
+    const title = document.createElement("span");
+    title.textContent = session.title;
+    title.title = session.title;
+    const metadata = document.createElement("small");
+    metadata.textContent = `${formatDate(session.updated_at)} · ${session.turn_count} 轮`;
+    open.append(title, metadata);
+    open.addEventListener("click", () => changeSession(session.id).catch(showError));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "icon-button delete session-delete";
+    remove.setAttribute("aria-label", `删除会话：${session.title}`);
+    remove.innerHTML = icon("trash");
+    remove.addEventListener("click", () => deleteSession(session.id).catch(showError));
+    row.append(open, remove);
+    list.append(row);
+  }
+  updateChatControls();
+}
+
+async function refreshSessions() {
+  const generation = ++state.sessionsRequest;
+  const response = await api("/api/sessions");
+  if (generation !== state.sessionsRequest) return;
+  state.sessions = response.items;
+  renderSessions();
+}
+
+function clearChat() {
+  $("#messages").replaceChildren();
+  $("#chat-empty").hidden = false;
+  $("#question-input").value = "";
+  $("#chat-stage").textContent = "";
+  renderSources([]);
+}
+
+function rememberSession(id) {
+  state.session = id;
+  localStorage.setItem("knowledge-session", id);
+  renderSessions();
+}
+
+async function loadHistory(id = state.session) {
+  state.historyLoading = true;
+  updateChatControls();
+  try {
+    const response = await api(`/api/sessions/${encodeURIComponent(id)}`);
+    rememberSession(id);
+    clearChat();
+    for (const turn of response.turns) {
+      addMessage("user", turn.question);
+      addMessage("assistant", turn.answer, turn.sources, false, turn.model);
+    }
+    renderSources(response.turns.at(-1)?.sources || []);
+  } finally {
+    state.historyLoading = false;
+    updateChatControls();
+  }
+}
+
+async function changeSession(id) {
+  if (chatLocked() || id === state.session) return;
+  await loadHistory(id);
+}
+
+function newSession() {
+  rememberSession(crypto.randomUUID());
+  clearChat();
+  $("#question-input").focus();
+}
+
+async function deleteSession(id) {
+  if (chatLocked() || !confirm("确定删除这段会话及全部历史记录吗？")) return;
+  state.historyLoading = true;
+  updateChatControls();
+  try {
+    await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (state.session === id) newSession();
+    await refreshSessions();
+  } finally {
+    state.historyLoading = false;
+    updateChatControls();
+  }
+}
+
+async function* readChatEvents(stream) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      let separator;
+      while ((separator = /\r?\n\r?\n/.exec(buffer))) {
+        const message = buffer.slice(0, separator.index);
+        buffer = buffer.slice(separator.index + separator[0].length);
+        const lines = message.split(/\r?\n/);
+        const event = lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
+        const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart());
+        if (event && data.length) yield [event, JSON.parse(data.join("\n"))];
+      }
+      if (done) return;
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* 请求已中止时流已关闭。 */ }
+    reader.releaseLock();
+  }
 }
 
 async function sendQuestion(question) {
-  if (state.busy || !question.trim()) return;
+  question = question.trim();
+  if (chatLocked() || !question) return;
   if (!state.chatModelId) { notify("请先选择对话模型", true); return; }
-  const modelId = state.chatModelId;
-  state.busy = true;
-  $("#send-button").disabled = true;
+  const controller = new AbortController();
+  state.chatController = controller;
+  updateChatControls();
   $("#question-input").value = "";
   addMessage("user", question);
-  const pending = addMessage("assistant", "正在检索资料并整理回答…", [], true);
+  const pending = addMessage("assistant", "正在准备回答…", [], true);
+  const content = pending.querySelector(".message-text");
+  const status = $("#chat-stage");
+  status.textContent = "正在准备回答…";
+  renderSources([]);
+  const phases = { rewriting: "正在理解追问…", retrieving: "正在检索资料…", reranking: "正在重排资料…", generating: "正在生成回答…" };
+  let answer = "";
+  let sources = [];
+  let frame = null;
+  let completed = false;
   try {
-    const result = await api("/api/chat", { method: "POST", body: { session_id: state.session, question, model_id: modelId } });
-    const content = pending.querySelector(".message-text");
-    content.classList.remove("message-loading");
-    content.textContent = result.answer;
-    if (result.model) pending.querySelector(".message-label").textContent = `知识助手 · ${result.model.name}`;
-    if (result.sources.length) addSourcesAction(pending, result.sources);
-    renderSources(result.sources);
+    const response = await apiResponse("/api/chat/stream", { method: "POST", signal: controller.signal,
+      body: { session_id: state.session, question, model_id: state.chatModelId } });
+    for await (const [event, data] of readChatEvents(response.body)) {
+      if (event === "stage") {
+        status.textContent = phases[data.stage];
+        if (!answer) content.textContent = phases[data.stage];
+      } else if (event === "sources") {
+        sources = data.sources;
+        renderSources(sources);
+      } else if (event === "delta") {
+        content.classList.remove("message-loading");
+        answer += data.content;
+        if (frame === null) frame = requestAnimationFrame(() => {
+          frame = null;
+          renderAnswer(content, answer, sources);
+          scrollChat();
+        });
+      } else if (event === "done") {
+        completed = true;
+        sources = data.sources;
+        answer = data.answer;
+        const timing = data.timings_ms;
+        status.textContent = timing.ttft_ms === null ? `用时 ${(timing.total_ms / 1000).toFixed(1)} 秒`
+          : `生成首字 ${(timing.ttft_ms / 1000).toFixed(1)} 秒 · 全程 ${(timing.total_ms / 1000).toFixed(1)} 秒`;
+        if (data.model) pending.querySelector(".message-label").textContent = `知识助手 · ${data.model.name}`;
+        break;
+      } else if (event === "error") {
+        throw new Error(data.detail);
+      }
+    }
+    if (!completed) throw new Error("回答连接提前结束，请重新发送问题");
+    refreshSessions().catch(showError);
   } catch (error) {
-    const content = pending.querySelector(".message-text");
-    content.classList.remove("message-loading");
-    content.classList.add("message-error");
-    content.textContent = error.message;
-    $("#question-input").value = question;
+    const stopped = controller.signal.aborted;
+    status.textContent = stopped ? "已停止生成" : error.message;
+    pending.querySelector(".message-label").textContent = `知识助手 · ${stopped ? "已停止" : "未完成"}`;
+    if (!stopped) content.classList.add("message-error");
+    if (!answer) content.textContent = status.textContent;
+    if (!stopped && !$("#question-input").value) $("#question-input").value = question;
   } finally {
-    state.busy = false;
-    $("#send-button").disabled = false;
+    if (frame !== null) cancelAnimationFrame(frame);
+    content.classList.remove("message-loading");
+    if (answer) renderAnswer(content, answer, sources);
+    if (sources.length) addSourcesAction(pending, sources);
+    state.chatController = null;
+    updateChatControls();
     scrollChat();
   }
 }
@@ -611,18 +823,21 @@ async function uploadFiles(files) {
   }
 }
 
-async function loadDemo() {
-  if (!confirm("将载入 12 份虚构演示资料，并使用当前向量模型。继续吗？")) return;
-  const button = $("#load-demo");
-  button.disabled = true;
+async function loadDemo(button) {
+  const label = button.textContent;
+  const dataset = button.dataset.sample;
+  const title = dataset === "hard" ? "挑战资料" : "演示资料";
+  if (!confirm(`将载入虚构${title}，并使用当前向量模型。继续吗？`)) return;
+  const samples = $$("[data-sample]");
+  samples.forEach((sample) => { sample.disabled = true; });
   button.textContent = "正在载入…";
   try {
-    const result = await api("/api/demo/load", { method: "POST" });
+    const result = await api(`/api/demo/load?dataset=${encodeURIComponent(dataset)}`, { method: "POST" });
     await refreshDocuments(true);
     notify(`已载入 ${result.added} 份，已存在 ${result.skipped} 份`);
   } finally {
-    button.disabled = false;
-    button.textContent = "载入演示资料";
+    samples.forEach((sample) => { sample.disabled = false; });
+    button.textContent = label;
   }
 }
 
@@ -638,10 +853,12 @@ async function importGolden(file) {
 }
 
 function updateDatasetNotice() {
-  const demo = $("#eval-dataset").value === "demo";
-  $("#dataset-notice span:last-child").textContent = demo
-    ? "模拟问题和示例文档仅用于演示，不代表真实业务效果。"
-    : "请确认问题及相关文档标注来自真实业务资料。";
+  const notices = {
+    demo: "模拟问题和示例文档仅用于演示，不代表真实业务效果。",
+    hard: "请先在知识库载入挑战资料。包含近似合同版本、条款编号及口语改写，内容均为虚构。",
+    business: "请确认问题及相关文档标注来自真实业务资料。",
+  };
+  $("#dataset-notice span:last-child").textContent = notices[$("#eval-dataset").value];
 }
 
 async function refreshEvaluation() {
@@ -676,7 +893,7 @@ function renderRuns() {
   for (const run of state.runs) {
     const button = document.createElement("button");
     button.className = `run-row${state.selectedRun === run.id ? " selected" : ""}`;
-    const dataset = run.dataset === "demo" ? "模拟数据" : "业务数据";
+    const dataset = { demo: "模拟数据", hard: "挑战评估集", business: "业务数据" }[run.dataset];
     const title = `${names[run.strategy]}${run.rerank ? " + 重排序" : ""}`;
     button.innerHTML = `<span class="run-icon">${icon("chart")}</span><span class="run-name">${escapeHtml(title)}<small>${dataset} · Top ${run.top_k} · ${escapeHtml(formatDate(run.created_at))}</small></span><span class="${run.metrics ? "run-result" : "run-status"}">${run.metrics ? percent(run.metrics.recall) : escapeHtml(statuses[run.status] || run.status)}</span>`;
     button.addEventListener("click", () => selectRun(run.id).catch(showError));
@@ -691,18 +908,21 @@ async function selectRun(id) {
     $("#metric-hit").textContent = percent(run.metrics.hit_rate);
     $("#metric-recall").textContent = percent(run.metrics.recall);
     $("#metric-mrr").textContent = run.metrics.mrr.toFixed(3);
+    $("#metric-ndcg").textContent = decimalMetric(run.metrics.ndcg);
+    $("#metric-avg-latency").textContent = latencyMetric(run.metrics.avg_latency_ms);
     $("#metric-latency").textContent = `${Math.round(run.metrics.p95_latency_ms)} ms`;
     state.selectedCases = run.results || [];
     state.casePage = 0;
     $("#case-card").hidden = false;
     renderCases();
   } else {
-    ["#metric-hit", "#metric-recall", "#metric-mrr", "#metric-latency"].forEach((selector) => { $(selector).textContent = "—"; });
+    ["#metric-hit", "#metric-recall", "#metric-mrr", "#metric-ndcg", "#metric-avg-latency", "#metric-latency"].forEach((selector) => { $(selector).textContent = "—"; });
     if (run.error) notify(run.error, true);
     state.selectedCases = [];
     $("#case-card").hidden = true;
   }
   renderRuns();
+  updateComparison();
 }
 
 function renderCases() {
@@ -730,16 +950,38 @@ function renderCases() {
   $("#case-next").disabled = state.casePage >= pages - 1;
 }
 
+function decimalMetric(value) { return Number.isFinite(value) ? value.toFixed(3) : "—"; }
+function latencyMetric(value) { return Number.isFinite(value) ? `${Math.round(value)} ms` : "—"; }
+
 function updateComparison() {
   const completed = state.runs.filter((run) => run.status === "completed" && run.metrics);
-  $("#comparison-result").textContent = "完成两次可比较的评估后显示差异。";
-  if (completed.length < 2) return;
-  const latest = completed[0];
-  const previous = completed.slice(1).find((run) => run.dataset_hash === latest.dataset_hash && run.top_k === latest.top_k);
-  if (!previous) return;
-  const delta = latest.metrics.recall - previous.metrics.recall;
-  const relative = previous.metrics.recall === 0 ? "基线为零，无法计算相对变化" : `相对变化 ${delta >= 0 ? "+" : ""}${(delta / previous.metrics.recall * 100).toFixed(1)}%`;
-  $("#comparison-result").innerHTML = `相同评估集和 Top K 的最近两次记录：<strong>${percent(previous.metrics.recall)} → ${percent(latest.metrics.recall)}</strong><br>${escapeHtml(relative)}<br>请确认评估期间文档库未发生变化。`;
+  const matches = new Map();
+  const anchor = completed.find((run) => run.id === state.selectedRun) || completed[0];
+  const hint = $("#comparison-result");
+  const rows = $("#comparison-rows");
+  rows.replaceChildren();
+  if (anchor) {
+    for (const run of completed) {
+      if (run.dataset_hash !== anchor.dataset_hash || run.top_k !== anchor.top_k) continue;
+      const key = `${run.strategy}:${run.rerank}`;
+      if (!matches.has(key) || run.id === anchor.id) matches.set(key, run);
+    }
+  }
+  $("#comparison-table").hidden = matches.size < 2;
+  hint.textContent = matches.size < 2 ? "用同一评估集与 Top K 运行至少两种策略后显示对比。"
+    : `相同评估集 · Top ${anchor.top_k} · ${matches.size} 种策略`;
+  for (const run of matches.values()) {
+    const row = document.createElement("tr");
+    const strategy = { hybrid: "混合", keyword: "关键词", vector: "向量" }[run.strategy];
+    const metrics = run.metrics;
+    for (const value of [`${strategy}${run.rerank ? " + 重排" : ""}`, percent(metrics.hit_rate), percent(metrics.recall),
+      decimalMetric(metrics.mrr), decimalMetric(metrics.ndcg), latencyMetric(metrics.avg_latency_ms), latencyMetric(metrics.p95_latency_ms)]) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    }
+    rows.append(row);
+  }
 }
 
 async function startEvaluation() {
@@ -808,15 +1050,10 @@ function bindEvents() {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); $("#chat-form").requestSubmit(); }
   });
   $$(".suggestion").forEach((button) => button.addEventListener("click", () => { $("#question-input").value = button.dataset.question; $("#question-input").focus(); }));
-  $("#new-chat").addEventListener("click", () => {
-    if (state.busy) { notify("请等待当前回答完成", true); return; }
-    state.session = crypto.randomUUID();
-    localStorage.setItem("knowledge-session", state.session);
-    $("#messages").replaceChildren();
-    $("#chat-empty").hidden = false;
-    $("#question-input").value = "";
-    renderSources([]);
-    $("#question-input").focus();
+  $("#new-chat").addEventListener("click", newSession);
+  $("#stop-chat").addEventListener("click", () => {
+    state.chatController?.abort();
+    updateChatControls();
   });
   $("#upload-button").addEventListener("click", () => $("#document-file").click());
   $("#document-file").addEventListener("change", (event) => uploadFiles([...event.target.files]).catch(showError));
@@ -836,7 +1073,7 @@ function bindEvents() {
     state.documentCursor = state.documentPrevious.pop();
     refreshDocuments().catch(showError);
   });
-  $("#load-demo").addEventListener("click", () => loadDemo().catch(showError));
+  $$("[data-sample]").forEach((button) => button.addEventListener("click", () => loadDemo(button).catch(showError)));
   $("#import-golden").addEventListener("click", () => $("#golden-file").click());
   $("#golden-file").addEventListener("change", (event) => { if (event.target.files[0]) importGolden(event.target.files[0]).catch(showError); });
   $("#eval-dataset").addEventListener("change", updateDatasetNotice);
@@ -862,7 +1099,7 @@ function bindEvents() {
 }
 
 async function initializeWorkspace() {
-  await Promise.all([refreshOverview(), loadHistory(), refreshModels(), refreshEmbeddingModels()]);
+  await Promise.all([refreshOverview(), loadHistory(), refreshSessions(), refreshModels(), refreshEmbeddingModels()]);
   $("#change-key").hidden = !state.authRequired;
 }
 

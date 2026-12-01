@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 
 from app.config import Settings
 from app.domain import SearchHit
@@ -12,6 +13,10 @@ class Retriever:
         self.models = models
 
     async def search(self, query: str, strategy: str = "hybrid", rerank: bool = True, top_k: int = 5):
+        candidates = await self.candidates(query, strategy, top_k)
+        return await self.finish(query.strip(), candidates, rerank, top_k)
+
+    async def candidates(self, query: str, strategy: str, top_k: int):
         query = query.strip()
         if not query:
             raise ValueError("请输入检索问题")
@@ -24,6 +29,9 @@ class Retriever:
             try:
                 vector = await self.models.embed_query(query)
                 vector_hits = await self.store.vector_search(vector, count)
+                threshold = self.settings.vector_score_threshold
+                if threshold:
+                    vector_hits = [hit for hit in vector_hits if hit.score >= threshold]
             except BaseException:
                 if keyword_task:
                     keyword_task.cancel()
@@ -56,7 +64,26 @@ class Retriever:
         else:
             raise ValueError("不支持的检索策略")
 
-        if rerank:
-            return await self.models.rerank(query, hits, top_k)
-        return hits[:top_k]
+        return hits
+
+    async def finish(self, query: str, hits: list[SearchHit], rerank: bool, top_k: int):
+        if rerank and hits:
+            hits = await self.models.rerank(query, hits, len(hits))
+            threshold = self.settings.rerank_score_threshold
+            if threshold:
+                hits = [hit for hit in hits if hit.rerank_score >= threshold]
+        cap = self.settings.max_chunks_per_document
+        if not cap:
+            return hits[:top_k]
+        selected = []
+        counts = Counter()
+        for hit in hits:
+            document_id = hit.chunk.document_id
+            if counts[document_id] >= cap:
+                continue
+            selected.append(hit)
+            counts[document_id] += 1
+            if len(selected) == top_k:
+                break
+        return selected
 
