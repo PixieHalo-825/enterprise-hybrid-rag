@@ -224,14 +224,18 @@ class LocalStore:
         async with self.write_lock, self.lock:
             await run_in_thread(self._delete_document, document_id)
 
+    async def retire_document(self, document: Document):
+        await self.delete_document(document.id)
+
     def _delete_document(self, document_id: str):
         if document_id not in self.documents:
             raise KeyError(document_id)
         chunks = [self.chunks[chunk_id] for chunk_id in self.document_chunks[document_id]]
         index = keyword_index(chunks)
-        for path in (self.documents_dir / f"{document_id}.json", self.hash_dir / f"{document_id}.json", self.vectors_dir / f"{document_id}.npy", self.originals_dir / document_id):
-            path.unlink(missing_ok=True)
+        (self.documents_dir / f"{document_id}.json").unlink()
         self._remove_memory(document_id, chunks, index)
+        self._remove_files((self.hash_dir / f"{document_id}.json", self.vectors_dir / f"{document_id}.npy",
+                            self.originals_dir / document_id))
 
     async def list_documents(self, limit: int = 50, query: str = "", cursor: str | None = None):
         async with self.lock:
@@ -247,6 +251,15 @@ class LocalStore:
             page = documents[:limit]
             next_cursor = encode_cursor([page[-1].created_at, page[-1].id]) if len(documents) > limit else None
             return page, next_cursor
+
+    async def find_by_filename(self, filename: str):
+        async with self.lock:
+            return max((doc for doc in self.documents.values() if doc.filename == filename),
+                       key=lambda doc: (doc.created_at, doc.id), default=None)
+
+    def rebuild_metadata(self):
+        for path in sorted(self.documents_dir.glob("*.json")):
+            yield Document.model_validate(json.loads(path.read_text(encoding="utf-8"))["document"])
 
     async def get_document(self, document_id: str):
         async with self.lock:

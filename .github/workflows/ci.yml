@@ -1,0 +1,38 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m ruff check
+      - run: python -m pytest --cov --cov-report=term-missing --cov-fail-under=75
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config --quiet
+      - run: docker compose build app
+      - name: Verify enterprise startup and readiness
+        env:
+          APP_MODE: enterprise
+          APP_ACCESS_KEY: ci-test-access
+          QWEN_API_KEY: ci-placeholder
+          EMBEDDING_API_KEY: ci-placeholder
+        run: |
+          docker compose up --detach --wait
+          curl --fail http://127.0.0.1:8000/api/health
+          curl --fail http://127.0.0.1:8000/api/ready
+          docker compose stop redis
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8000/api/ready)" = 503
+      - if: always()
+        run: docker compose logs --no-color

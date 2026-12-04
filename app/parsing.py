@@ -199,14 +199,20 @@ def split_blocks(blocks, filename, settings):
     yield from prose()
 
 
-def parse_document(filename: str, content: bytes, settings: Settings, document_id: str | None = None):
+def validate_upload(filename: str, size: int, settings: Settings):
     safe_name = Path(filename.replace("\\", "/")).name
     suffix = Path(safe_name).suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
         raise ValueError("仅支持 PDF、TXT、Markdown、Word（.docx）和 Excel（.xlsx）文件")
-    if not content or len(content) > settings.max_upload_mb * 1024 * 1024:
+    if not size or size > settings.max_upload_mb * 1024 * 1024:
         raise ValueError(f"文件为空或超过 {settings.max_upload_mb} MB")
 
+    return safe_name
+
+
+def parse_document(filename: str, content: bytes, settings: Settings, document_id: str | None = None):
+    safe_name = validate_upload(filename, len(content), settings)
+    suffix = Path(safe_name).suffix.lower()
     scanned_pages = []
     page_count = 1
     if suffix == ".pdf":

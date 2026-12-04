@@ -81,7 +81,8 @@ class ConversationService:
             if not (await self.store.stats())["documents"]:
                 raise ValueError("知识库中还没有文档，请先上传文档")
             recent = await self.memory.recent(session_id)
-            timings = {"rewrite_ms": 0.0, "retrieval_ms": 0.0, "rerank_ms": 0.0, "generation_ms": 0.0, "ttft_ms": None}
+            timings = dict.fromkeys(("rewrite_ms", "keyword_ms", "vector_ms", "retrieval_ms", "rerank_ms", "generation_ms"), 0.0)
+            timings["ttft_ms"] = None
             if recent:
                 yield "stage", {"stage": "rewriting"}
                 clock = perf_counter()
@@ -92,20 +93,15 @@ class ConversationService:
 
             yield "stage", {"stage": "retrieving"}
             clock = perf_counter()
-            if streaming:
-                hits = await self.retriever.candidates(standalone, "hybrid", self.settings.result_count)
-                timings["retrieval_ms"] = elapsed(clock)
-                if hits and self.settings.rerank_enabled:
-                    yield "stage", {"stage": "reranking"}
-                clock = perf_counter()
-                hits = await self.retriever.finish(standalone, hits, self.settings.rerank_enabled, self.settings.result_count)
-                if self.settings.rerank_enabled:
-                    timings["rerank_ms"] = elapsed(clock)
-            else:
-                hits = await self.retriever.search(
-                    standalone, strategy="hybrid", rerank=self.settings.rerank_enabled, top_k=self.settings.result_count,
-                )
-                timings["retrieval_ms"] = elapsed(clock)
+            hits = await self.retriever.candidates(standalone, "hybrid", self.settings.result_count, timings)
+            timings["retrieval_ms"] = elapsed(clock)
+            use_rerank = bool(hits and self.settings.rerank_enabled)
+            if use_rerank:
+                yield "stage", {"stage": "reranking"}
+            clock = perf_counter()
+            hits = await self.retriever.finish(standalone, hits, use_rerank, self.settings.result_count)
+            if use_rerank:
+                timings["rerank_ms"] = elapsed(clock)
 
             remaining = self.settings.context_char_budget
             references = []

@@ -108,7 +108,7 @@
         </div>
         <div class="content-card document-card">
           <div class="card-heading"><div><h2>文档列表</h2><p>支持 PDF、Word（.docx）、Excel（.xlsx）、TXT、Markdown，纯文本需使用 UTF-8。</p></div><label class="search-box"><svg class="icon"><use href="#icon-search"></use></svg><input id="document-filter" placeholder="搜索文档名称" aria-label="搜索文档名称"></label></div>
-          <div class="table-scroll"><table><thead><tr><th>文档名称</th><th>页数 / 片段</th><th>添加时间</th><th class="right">操作</th></tr></thead><tbody id="document-rows"></tbody></table></div>
+          <div class="table-scroll"><table><thead><tr><th>文档名称</th><th>入库状态</th><th>添加时间</th><th class="right">操作</th></tr></thead><tbody id="document-rows"></tbody></table></div>
           <div class="table-empty" id="documents-empty" hidden><span class="empty-icon"><svg class="icon"><use href="#icon-folder"></use></svg></span><strong>暂无文档</strong><p>上传文档或载入演示资料后开始提问。</p></div>
           <div class="table-footer"><span id="documents-footer">当前页 0 份文档</span><div class="pagination"><button id="documents-previous" type="button" disabled>上一页</button><button id="documents-next" type="button" disabled>下一页</button></div></div>
         </div>
@@ -123,7 +123,7 @@
         <div class="model-section-heading"><div><h2>对话模型</h2><p>在这里维护地址、模型 ID 和密钥。</p></div><span class="small-tag" id="model-count">0 个</span></div>
         <div class="model-grid" id="model-list"></div>
         <p class="model-footnote">切换对话模型不会改变向量模型和已有索引。密钥保存在服务端本地数据目录，页面不会显示已保存的密钥。</p>
-        <div class="model-section-heading"><div><h2>向量模型</h2><p>用于文档向量化和语义检索；切换时将重新建立索引。</p></div><button class="button secondary" id="add-embedding-model" type="button">添加向量模型</button></div>
+        <div class="model-section-heading"><div><h2>向量模型</h2><p>用于文档向量化和语义检索；切换时将重新建立索引。</p></div><div class="heading-actions"><button class="button secondary" id="reindex-documents" type="button">按原件重建</button><button class="button secondary" id="add-embedding-model" type="button">添加向量模型</button></div></div>
         <div class="embedding-progress" id="embedding-progress" aria-live="polite" hidden><div class="progress-text"><span id="embedding-progress-label"></span><span id="embedding-progress-count"></span></div><div class="progress-track"><span id="embedding-progress-bar"></span></div><p id="embedding-progress-detail"></p></div>
         <div class="model-grid" id="embedding-model-list"></div>
         <p class="model-footnote">本地 BGE-M3 无需向量接口密钥。切换期间可继续检索，文档增删将在重建完成后继续；原文件和旧索引会保留。</p>
@@ -182,6 +182,7 @@
         <label>显示名称<input id="model-name" maxlength="80" placeholder="例如：团队 Qwen3" required></label>
         <label>API 地址<input id="model-base-url" type="url" maxlength="2048" placeholder="https://服务地址/v1" required><small>填写接口基础地址，不含 /chat/completions。</small></label>
         <label>模型 ID<input id="model-id" maxlength="200" placeholder="例如：qwen3-32b" required></label>
+        <label>回答输出上限（token）<input id="model-max-output-tokens" type="number" min="128" max="32768" value="4096" required><small>长回答被截断时可调高此值，不能超过服务商支持的上限。</small></label>
         <label>API 密钥<input id="model-api-key" type="password" maxlength="4096" autocomplete="off" placeholder="填写服务提供的 API 密钥"><small id="model-key-help">使用无鉴权的本地服务时，可填写任意占位值。</small></label>
         <label class="model-clear-key" id="model-clear-key-label" hidden><input id="model-clear-key" type="checkbox">清除已保存的密钥</label>
         <details class="model-advanced"><summary>额外请求参数（JSON）</summary><label for="model-extra-body" class="sr-only">额外请求参数</label><textarea id="model-extra-body" rows="4" maxlength="10000" spellcheck="false">{}</textarea><small>用于服务商的扩展参数，例如关闭模型的思考模式。</small></details>

@@ -2,12 +2,14 @@ import asyncio
 import logging
 import shutil
 from contextlib import asynccontextmanager
+from itertools import islice
 from pathlib import Path
 from uuid import uuid4
 
 from app.config import Settings
 from app.embedding_registry import EmbeddingRegistry
 from app.model_services import ModelServices
+from app.parsing import parse_document
 from app.stores.local import LocalStore, run_in_thread
 
 logger = logging.getLogger("knowledge")
@@ -22,6 +24,55 @@ def create_store(settings: Settings, generation: str | None, require_existing: b
     from app.stores.enterprise import EnterpriseStore
 
     return EnterpriseStore(settings, generation=generation, require_existing=require_existing)
+
+
+async def document_batches(store):
+    if isinstance(store, LocalStore):
+        metadata = store.rebuild_metadata()
+        while page := await run_in_thread(lambda: list(islice(metadata, 100))):
+            yield page
+    else:
+        cursor = None
+        while True:
+            page, cursor = await store.list_documents(limit=100, cursor=cursor)
+            yield page
+            if not cursor:
+                break
+
+
+async def populate_generation(source, target, models, profile, status, *, from_originals):
+    await target.initialize()
+    await models.embed_query("向量模型连接测试")
+    async for documents in document_batches(source):
+        for document in documents:
+            if from_originals:
+                content = await run_in_thread((source.originals_dir / document.id).read_bytes)
+                updated, chunks = await run_in_thread(parse_document, document.filename, content, models.settings, document.id)
+                if updated.sha256 != document.sha256:
+                    raise ValueError(f"文档原件和已登记的校验值不同：{document.filename}")
+                updated = updated.model_copy(update={"created_at": document.created_at})
+            else:
+                chunks = await source.get_chunks(document.id)
+                updated = document.model_copy(update=profile.identity())
+            vectors = await models.embed_documents([chunk.text for chunk in chunks])
+            await target.add_document(updated, chunks, vectors, None)
+            status["completed"] += 1
+
+
+async def discard_generation(store, generation):
+    if isinstance(store, LocalStore):
+        # 仅清理程序本次创建的索引代际，原件目录独立存放。
+        expected = (store.root / "indexes" / generation).resolve()
+        if expected != store.index_root.resolve() or expected.parent != (store.root / "indexes").resolve():
+            raise ValueError("不能清理非当前任务创建的索引目录")
+        await run_in_thread(shutil.rmtree, expected, ignore_errors=True)
+    else:
+        for index in (store.document_index, store.chunk_index):
+            try:
+                await store.es.options(ignore_status=404).indices.delete(index=index)
+            except Exception:
+                logger.exception("清理未完成的 Elasticsearch 索引失败：%s", index)
+    await store.close()
 
 
 class ReadWriteLock:
@@ -106,29 +157,17 @@ class EmbeddingManager:
                 async with self.control_lock:
                     self.testing -= 1
 
-    async def start_switch(self, profile_id: str):
+    async def start_switch(self, profile_id: str, *, from_originals: bool = False):
         async with self.control_lock:
             self.require_idle()
             profile = self.registry.get(profile_id)
-            if profile.id == self.registry.state.active_id:
+            if profile.id == self.registry.state.active_id and not from_originals:
                 raise ValueError("该向量模型已经在使用")
             if self.application.state.evaluation.tasks:
                 raise ValueError("请等待评估任务完成后再切换向量模型")
             self.status = {"status": "queued", "profile_id": profile.id, "completed": 0, "total": 0}
-            self.switch_task = asyncio.create_task(self._switch(profile))
+            self.switch_task = asyncio.create_task(self._switch(profile, from_originals))
             return dict(self.status)
-
-    async def _discard(self, store, generation):
-        if self.settings.app_mode == "local":
-            path = self.settings.data_dir / "local" / "indexes" / generation
-            await run_in_thread(shutil.rmtree, path, ignore_errors=True)
-        else:
-            for index in (store.document_index, store.chunk_index):
-                try:
-                    await store.es.options(ignore_status=404).indices.delete(index=index)
-                except Exception:
-                    logger.exception("清理未完成的 Elasticsearch 索引失败：%s", index)
-        await store.close()
 
     async def _commit(self, profile, generation, target_settings, target_store, target_models, committed):
         from app.conversation import ConversationService
@@ -158,7 +197,7 @@ class EmbeddingManager:
         except Exception:
             logger.exception("关闭旧索引连接失败")
 
-    async def _switch(self, profile):
+    async def _switch(self, profile, from_originals):
         state = self.application.state
         generation = uuid4().hex
         target_settings = profile.apply(self.settings)
@@ -167,24 +206,13 @@ class EmbeddingManager:
         committed = {"value": False}
         self.status["status"] = "running"
         try:
-            target_store = create_store(target_settings, generation)
+            target_store = await run_in_thread(create_store, target_settings, generation)
             target_models = ModelServices(target_settings)
             async with self.mutation_lock:
                 old_store = state.store
-                await target_store.initialize()
-                await target_models.embed_query("向量模型连接测试")
                 self.status["total"] = (await old_store.stats())["documents"]
-                cursor = None
-                while True:
-                    documents, cursor = await old_store.list_documents(limit=100, cursor=cursor)
-                    for document in documents:
-                        chunks = await old_store.get_chunks(document.id)
-                        vectors = await target_models.embed_documents([chunk.text for chunk in chunks])
-                        updated = document.model_copy(update=profile.identity())
-                        await target_store.add_document(updated, chunks, vectors, None)
-                        self.status["completed"] += 1
-                    if not cursor:
-                        break
+                await populate_generation(old_store, target_store, target_models, profile, self.status,
+                                          from_originals=from_originals)
                 commit_task = asyncio.create_task(self._commit(
                     profile, generation, target_settings, target_store, target_models, committed,
                 ))
@@ -203,7 +231,7 @@ class EmbeddingManager:
                 self.status.update(status="failed", error=str(exc))
         finally:
             if not committed["value"] and target_store is not None:
-                await self._discard(target_store, generation)
+                await discard_generation(target_store, generation)
             if target_models is not None:
                 await target_models.close()
 

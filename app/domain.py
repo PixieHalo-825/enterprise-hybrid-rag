@@ -17,6 +17,8 @@ class Document(BaseModel):
     embedding_dimensions: int
     embedding_endpoint_hash: str
     size_bytes: int
+    status: Literal["processing", "ready", "failed"] = "ready"
+    error: str | None = None
     skipped_scanned_pages: list[int] = Field(default_factory=list)
 
 

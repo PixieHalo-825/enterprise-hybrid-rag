@@ -1,4 +1,39 @@
+name: knowledge
+
 services:
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_LOCAL_MODELS: ${INSTALL_LOCAL_MODELS:-false}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_MODE: ${APP_MODE:-local}
+      APP_ACCESS_KEY: ${APP_ACCESS_KEY:-}
+      DATA_DIR: /srv/knowledge/data
+      QWEN_API_KEY: ${QWEN_API_KEY:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      REDIS_URL: redis://redis:6379/0
+      RERANK_URL: ${COMPOSE_RERANK_URL:-http://reranker/rerank}
+      RERANK_ENABLED: ${RERANK_ENABLED:-false}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - knowledge-data:/srv/knowledge/data
+      - ${KNOWLEDGE_MODELS_VOLUME:-knowledge-models}:/srv/knowledge/data/models
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.17.4
     environment:
@@ -9,6 +44,11 @@ services:
       - "127.0.0.1:9200:9200"
     volumes:
       - elastic-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s"]
+      interval: 10s
+      timeout: 8s
+      retries: 12
   redis:
     image: redis:7.4-alpine
     command: ["redis-server", "--appendonly", "yes"]
@@ -16,6 +56,11 @@ services:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
   reranker:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
     profiles: ["models"]
@@ -25,6 +70,8 @@ services:
     volumes:
       - model-data:/data
 volumes:
+  knowledge-data:
+  knowledge-models:
   elastic-data:
   redis-data:
   model-data:

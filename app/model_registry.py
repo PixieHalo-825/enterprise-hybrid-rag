@@ -13,6 +13,7 @@ class ModelProfileData(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     base_url: str = Field(min_length=1, max_length=2048)
     model: str = Field(min_length=1, max_length=200)
+    max_output_tokens: int = Field(default=4096, ge=128, le=32768)
     extra_body: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("name", "base_url", "model", mode="before")
@@ -33,7 +34,7 @@ class ModelProfileData(BaseModel):
     @field_validator("extra_body")
     @classmethod
     def validate_extra_body(cls, value):
-        reserved = {"model", "messages", "stream", "temperature", "max_tokens"}
+        reserved = {"model", "messages", "stream", "temperature", "max_tokens", "max_completion_tokens"}
         if reserved.intersection(value):
             raise ValueError("额外参数不能覆盖模型、消息或标准生成参数")
         try:
@@ -68,7 +69,7 @@ class ModelProfile(ModelProfileData):
     def public(self, default_id: str):
         return {
             "id": self.id, "name": self.name, "base_url": self.base_url,
-            "model": self.model, "extra_body": self.extra_body,
+            "model": self.model, "max_output_tokens": self.max_output_tokens, "extra_body": self.extra_body,
             "has_api_key": bool(self.api_key), "is_default": self.id == default_id,
         }
 

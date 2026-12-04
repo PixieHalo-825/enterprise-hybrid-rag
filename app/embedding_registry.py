@@ -108,18 +108,22 @@ class EmbeddingRegistry:
                 id="bge-m3", name="本地 BGE-M3", backend="local", model="BAAI/bge-m3",
                 dimensions=1024, model_path=str(settings.data_dir / "models" / "bge-m3"),
             )
-            configured = EmbeddingProfile(
-                id="configured", name="当前向量模型", backend=settings.embedding_backend,
-                model=settings.embedding_model, dimensions=settings.embedding_dimensions,
-                model_path=str(settings.embedding_model_path), device=settings.embedding_device,
-                max_length=settings.embedding_max_length, pooling=settings.embedding_pooling,
-                base_url=settings.embedding_base_url, api_key=settings.embedding_api_key,
-                batch_size=settings.embedding_batch_size, query_instruction=settings.embedding_query_instruction,
-            )
+            configured = self.from_settings(settings)
             profiles = [configured]
             if configured.identity() != local.identity():
                 profiles.append(local)
             self.state = EmbeddingRegistryState(active_id=configured.id, profiles=profiles)
+
+    @staticmethod
+    def from_settings(settings):
+        return EmbeddingProfile(
+            id="configured", name="当前向量模型", backend=settings.embedding_backend,
+            model=settings.embedding_model, dimensions=settings.embedding_dimensions,
+            model_path=str(settings.embedding_model_path), device=settings.embedding_device,
+            max_length=settings.embedding_max_length, pooling=settings.embedding_pooling,
+            base_url=settings.embedding_base_url, api_key=settings.embedding_api_key,
+            batch_size=settings.embedding_batch_size, query_instruction=settings.embedding_query_instruction,
+        )
 
     def _save(self, state):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -165,9 +169,11 @@ class EmbeddingRegistry:
         return profile.public(self.state.active_id)
 
     def activate(self, profile_id: str, generation: str):
-        self.get(profile_id)
-        self._save(EmbeddingRegistryState(active_id=profile_id, profiles=self.state.profiles,
-                                          index_generation=generation))
+        self.activate_profile(self.get(profile_id), generation)
+
+    def activate_profile(self, profile: EmbeddingProfile, generation: str):
+        profiles = [item for item in self.state.profiles if item.id != profile.id] + [profile]
+        self._save(EmbeddingRegistryState(active_id=profile.id, profiles=profiles, index_generation=generation))
 
     def delete(self, profile_id: str):
         self.get(profile_id)

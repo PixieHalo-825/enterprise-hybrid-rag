@@ -2,17 +2,28 @@ import asyncio
 import hmac
 import json
 import logging
-from contextlib import aclosing, asynccontextmanager
+import re
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryFile
+from time import perf_counter
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import httpx
+from elastic_transport import TransportError
+from elasticsearch import ApiError as ElasticsearchError
+from elasticsearch import AsyncElasticsearch
 from fastapi import FastAPI, File, Query, Request, UploadFile
 from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from openai import APIError
+from filelock import FileLock, Timeout
+from openai import APIConnectionError, APIError, APITimeoutError
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app import SERVICE_ID
 from app.config import get_settings
@@ -21,60 +32,137 @@ from app.domain import SESSION_ID_PATTERN, ChatRequest, EvaluationRequest, Searc
 from app.embedding_manager import EmbeddingManager, create_store
 from app.embedding_registry import EmbeddingProfileInput, EmbeddingRegistry
 from app.evaluation import EvaluationService, demo_documents
+from app.ingestion import Ingestion
 from app.memory import EnterpriseMemory, LocalMemory
 from app.model_registry import ModelProfileInput
-from app.model_services import ModelServices
+from app.model_services import GenerationInterrupted, ModelServices
 from app.parsing import parse_document
 from app.retrieval import Retriever
 from app.stores.local import run_in_thread
 
-logger = logging.getLogger("knowledge")
+logger = logging.getLogger("uvicorn.error").getChild("knowledge")
 settings = get_settings()
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-    embedding_registry = EmbeddingRegistry(settings)
-    active_settings = embedding_registry.get().apply(settings)
-    store = create_store(active_settings, embedding_registry.state.index_generation, require_existing=True)
-    await store.initialize()
-    await run_in_thread(embedding_registry.initialize)
-    if settings.app_mode == "local":
-        memory = LocalMemory(settings)
-    else:
-        memory = EnterpriseMemory(settings, store.es)
-        await memory.initialize()
-    models = ModelServices(active_settings)
-    retriever = Retriever(active_settings, store, models)
-    evaluation = EvaluationService(settings, store, retriever, models)
-    application.state.store = store
-    application.state.memory = memory
-    application.state.models = models
-    application.state.retriever = retriever
-    application.state.evaluation = evaluation
-    application.state.conversation = ConversationService(active_settings, store, memory, retriever, models)
-    application.state.embedding_manager = EmbeddingManager(active_settings, embedding_registry, application)
+    await run_in_thread(settings.data_dir.mkdir, parents=True, exist_ok=True)
+    owner = FileLock(settings.data_dir / ".index-owner.lock", timeout=0)
     try:
-        yield
+        owner.acquire()
+    except Timeout as exc:
+        raise RuntimeError("数据目录正在被另一个服务或索引重建命令使用") from exc
+    application.state.startup_pending = True
+
+    async def retry_enterprise_start():
+        while True:
+            try:
+                async with serve(application):
+                    await asyncio.Future()
+            except (TransportError, RedisError):
+                await asyncio.sleep(5)
+
+    try:
+        async with AsyncExitStack() as stack:
+            try:
+                await stack.enter_async_context(serve(application))
+            except (TransportError, RedisError):
+                logger.warning("Elasticsearch 或 Redis 尚不可用，服务将自动重试初始化")
+                task = asyncio.create_task(retry_enterprise_start())
+                try:
+                    yield
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            else:
+                yield
     finally:
-        await evaluation.close()
-        await application.state.embedding_manager.close()
-        await memory.close()
-        await application.state.store.close()
-        await models.close()
+        owner.release()
+
+
+@asynccontextmanager
+async def serve(application: FastAPI):
+    async with AsyncExitStack() as cleanup:
+        embedding_registry = await run_in_thread(EmbeddingRegistry, settings)
+        active_settings = embedding_registry.get().apply(settings)
+        store = await run_in_thread(create_store, active_settings, embedding_registry.state.index_generation, require_existing=True)
+
+        async def close_store():
+            await application.state.store.close()
+
+        application.state.store = store
+        cleanup.push_async_callback(close_store)
+        await store.initialize()
+        await run_in_thread(embedding_registry.initialize)
+        memory = LocalMemory(settings) if settings.app_mode == "local" else EnterpriseMemory(settings, store.es)
+        cleanup.push_async_callback(memory.close)
+        if settings.app_mode == "enterprise":
+            await memory.initialize()
+        models = ModelServices(active_settings)
+        cleanup.push_async_callback(models.close)
+        retriever = Retriever(active_settings, store, models)
+        evaluation = EvaluationService(settings, store, retriever, models)
+        application.state.memory = memory
+        application.state.models = models
+        application.state.retriever = retriever
+        application.state.evaluation = evaluation
+        application.state.conversation = ConversationService(active_settings, store, memory, retriever, models)
+        manager = EmbeddingManager(active_settings, embedding_registry, application)
+        cleanup.push_async_callback(manager.close)
+        cleanup.push_async_callback(evaluation.close)
+        application.state.embedding_manager = manager
+        ingestion = Ingestion(settings, application.state)
+        cleanup.push_async_callback(ingestion.close)
+        application.state.ingestion = ingestion
+        await ingestion.start()
+        application.state.startup_pending = False
+        try:
+            yield
+        finally:
+            application.state.startup_pending = True
 
 
 app = FastAPI(title="企业知识库", lifespan=lifespan)
 
 
+def log_event(level, event, **fields):
+    logger.log(level, json.dumps({"event": event, **fields}, ensure_ascii=False))
+
+
 @app.middleware("http")
 async def authenticate(request: Request, call_next):
-    if request.url.path.startswith("/api/") and request.url.path != "/api/health" and settings.app_access_key:
-        supplied = request.headers.get("X-Access-Key", "")
-        if not hmac.compare_digest(supplied.encode("utf-8"), settings.app_access_key.encode("utf-8")):
-            return JSONResponse(status_code=401, content={"detail": "访问密钥无效或尚未填写"})
-    return await call_next(request)
+    supplied_id = request.headers.get("X-Request-ID", "")
+    request_id = supplied_id if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", supplied_id) else uuid4().hex
+    request.state.request_id = request_id
+    started = perf_counter()
+    path = request.url.path
+    probe = path in {"/api/health", "/api/ready"}
+    try:
+        if path.startswith("/api/") and not probe and settings.app_access_key and not hmac.compare_digest(
+            request.headers.get("X-Access-Key", "").encode("utf-8"), settings.app_access_key.encode("utf-8"),
+        ):
+            response = JSONResponse(status_code=401, content={"detail": "访问密钥无效或尚未填写"})
+        elif path.startswith("/api/") and not probe and getattr(request.app.state, "startup_pending", False):
+            response = JSONResponse(status_code=503, content={"detail": "知识库尚未就绪，请检查 /api/ready"})
+        else:
+            response = await call_next(request)
+    except Exception:
+        if not path.startswith("/api/"):
+            raise
+        logger.exception("API 请求失败：%s", request_id)
+        response = JSONResponse(status_code=500, content={"detail": "服务内部错误"})
+    response.headers["X-Request-ID"] = request_id
+    if path.startswith("/api/") and not probe:
+        route = request.scope.get("route")
+        log_event(logging.INFO, "http.response", request_id=request_id, method=request.method,
+                  route=route.path if route else path, status=response.status_code,
+                  response_start_ms=round((perf_counter() - started) * 1000, 2))
+    return response
+
+
+@app.exception_handler(GenerationInterrupted)
+async def generation_error_handler(request: Request, exc: GenerationInterrupted):
+    return JSONResponse(status_code=502, content={"detail": str(exc), "reason": exc.reason})
 
 
 @app.exception_handler(ValueError)
@@ -112,6 +200,82 @@ async def openai_error_handler(request: Request, exc: APIError):
 @app.get("/api/health")
 async def health():
     return {"service": SERVICE_ID, "status": "ok", "auth_required": bool(settings.app_access_key)}
+
+
+def data_writable():
+    with TemporaryFile(dir=settings.data_dir) as probe:
+        probe.write(b"ready")
+
+
+def local_model_configured(path):
+    return (path / "config.json").is_file() and find_spec("torch") is not None and find_spec("transformers") is not None
+
+
+@app.get("/api/ready")
+async def ready(request: Request):
+    state = request.app.state
+    initialized = not getattr(state, "startup_pending", True)
+    checks = {"startup": {"ok": initialized, "detail": "服务初始化"}}
+    if initialized:
+        worker = state.ingestion.worker
+        checks["ingestion"] = {"ok": worker is not None and not worker.done(), "detail": "文档入库任务运行中"}
+
+    async def probe(name, operation, detail):
+        try:
+            async with asyncio.timeout(2):
+                ok = await operation()
+            checks[name] = {"ok": ok is not False, "detail": detail}
+        except (TimeoutError, OSError, TransportError, RedisError, ElasticsearchError):
+            checks[name] = {"ok": False, "detail": detail}
+
+    async def elasticsearch():
+        auth = (settings.elasticsearch_username, settings.elasticsearch_password) if settings.elasticsearch_username else None
+        async with AsyncElasticsearch(settings.elasticsearch_url, basic_auth=auth, max_retries=0) as client:
+            health = await client.cluster.health()
+            return health["status"] in {"green", "yellow"}
+
+    async def redis():
+        async with Redis.from_url(settings.redis_url) as client:
+            return await client.ping()
+
+    async def configuration():
+        if initialized:
+            models = state.models
+            default = models.registry.get()
+            active = models.settings
+        else:
+            from app.model_registry import ModelRegistry
+
+            active = (await run_in_thread(EmbeddingRegistry, settings)).get().apply(settings)
+            default = (await run_in_thread(ModelRegistry, settings)).get()
+        checks["chat"] = {"ok": bool(default.api_key), "detail": "默认对话模型凭据"}
+        if active.embedding_backend == "local":
+            embedding_ok = await run_in_thread(local_model_configured, active.embedding_model_path)
+        else:
+            embedding_ok = bool(active.embedding_api_key)
+        checks["embedding"] = {"ok": embedding_ok, "detail": "向量模型凭据或本地模型文件及依赖"}
+        if active.rerank_enabled:
+            if active.rerank_backend == "local":
+                rerank_ok = await run_in_thread(local_model_configured, active.rerank_model_path)
+            else:
+                url = httpx.URL(active.rerank_url)
+                rerank_ok = url.scheme in {"http", "https"} and bool(url.host)
+            checks["rerank"] = {"ok": rerank_ok, "detail": "重排服务地址或本地模型文件及依赖"}
+
+    async def model_probe():
+        try:
+            await configuration()
+        except (OSError, ValueError, httpx.InvalidURL):
+            checks["model_configuration"] = {"ok": False, "detail": "无法读取或验证模型配置"}
+
+    probes = [probe("data_dir", lambda: run_in_thread(data_writable), "数据目录可写"), model_probe()]
+    if settings.app_mode == "enterprise":
+        probes.extend((probe("elasticsearch", elasticsearch, "Elasticsearch 集群可用"),
+                       probe("redis", redis, "Redis 可用")))
+    await asyncio.gather(*probes)
+    ok = all(check["ok"] for check in checks.values())
+    return JSONResponse(status_code=200 if ok else 503,
+                        content={"service": SERVICE_ID, "status": "ready" if ok else "unavailable", "checks": checks})
 
 
 @app.get("/api/overview")
@@ -212,6 +376,12 @@ async def activate_embedding_model(request: Request, profile_id: str):
     return await request.app.state.embedding_manager.start_switch(profile_id)
 
 
+@app.post("/api/documents/reindex", status_code=202)
+async def reindex_documents(request: Request):
+    manager = request.app.state.embedding_manager
+    return await manager.start_switch(manager.registry.state.active_id, from_originals=True)
+
+
 @app.get("/api/embedding-models/switch/status")
 async def embedding_switch_status(request: Request):
     return request.app.state.embedding_manager.status
@@ -222,23 +392,24 @@ async def documents(request: Request, query: str = Query(default="", max_length=
                     cursor: str | None = Query(default=None, max_length=1000), limit: int = Query(default=50, ge=1, le=100)):
     async with request.app.state.embedding_manager.access.read():
         result, next_cursor = await request.app.state.store.list_documents(limit=limit, query=query, cursor=cursor)
-    return {"items": [item.model_dump() for item in result], "next_cursor": next_cursor, "limit": limit}
+        ingestion = request.app.state.ingestion
+        pending = ingestion.list(query)
+        processing = any(job["status"] == "processing" for job in ingestion.jobs.values())
+    ready_ids = {item.id for item in result}
+    return {"items": [item.model_dump() for item in result], "next_cursor": next_cursor, "limit": limit,
+            "ingestion": [job for job in pending if job["id"] not in ready_ids], "processing": processing}
 
 
-@app.post("/api/documents")
-async def upload_document(request: Request, file: Annotated[UploadFile, File()]):
+DOCUMENT_ID_PATTERN = r"^(doc|demo)-[a-zA-Z0-9-]{1,80}$"
+
+
+@app.post("/api/documents", status_code=202)
+async def upload_document(request: Request, file: Annotated[UploadFile, File()],
+                          replace_id: str | None = Query(default=None, pattern=DOCUMENT_ID_PATTERN)):
     if not file.filename:
         raise ValueError("请选择文档")
     content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
-    manager = request.app.state.embedding_manager
-    async with manager.mutation_lock, manager.access.read():
-        active_settings = request.app.state.models.settings
-        document, chunks = await asyncio.to_thread(parse_document, file.filename, content, active_settings)
-        if await request.app.state.store.get_document(document.id):
-            raise ValueError("该文档已在知识库中")
-        vectors = await request.app.state.models.embed_documents([chunk.text for chunk in chunks])
-        await request.app.state.store.add_document(document, chunks, vectors, content)
-    return document.model_dump()
+    return await request.app.state.ingestion.submit(file.filename, content, replace_id)
 
 
 @app.post("/api/demo/load")
@@ -271,9 +442,7 @@ async def _load_demo(request: Request, dataset: str):
 
 
 @app.get("/api/documents/{document_id}/file")
-async def download_document(request: Request, document_id: str):
-    if not document_id.startswith(("doc-", "demo-")) or not document_id.replace("-", "").isalnum():
-        raise ValueError("文档编号无效")
+async def download_document(request: Request, document_id: Annotated[str, PathParam(pattern=DOCUMENT_ID_PATTERN)]):
     async with request.app.state.embedding_manager.access.read():
         document = await request.app.state.store.get_document(document_id)
         if not document:
@@ -283,11 +452,11 @@ async def download_document(request: Request, document_id: str):
 
 
 @app.delete("/api/documents/{document_id}")
-async def delete_document(request: Request, document_id: str):
-    if not document_id.startswith(("doc-", "demo-")) or not document_id.replace("-", "").isalnum():
-        raise ValueError("文档编号无效")
+async def delete_document(request: Request, document_id: Annotated[str, PathParam(pattern=DOCUMENT_ID_PATTERN)]):
+    if await request.app.state.ingestion.dismiss(document_id):
+        return {"deleted": document_id}
     manager = request.app.state.embedding_manager
-    async with manager.mutation_lock, manager.access.read():
+    async with manager.mutation_lock, manager.access.write():
         await request.app.state.store.delete_document(document_id)
     return {"deleted": document_id}
 
@@ -299,10 +468,44 @@ async def search(request: Request, body: SearchRequest):
     return {"items": [hit.as_dict() for hit in hits]}
 
 
+@asynccontextmanager
+async def trace_answer(request, streaming):
+    request_id = request.state.request_id
+    started = perf_counter()
+    metadata = {"request_id": request_id, "streaming": streaming, "status": "error"}
+    with request.app.state.models.answer_trace(request_id, streaming) as span:
+        def finish(result):
+            result["request_id"] = request_id
+            metadata.update(status="ok", **result["timings_ms"])
+            return result
+
+        try:
+            yield finish
+        except (asyncio.CancelledError, GeneratorExit):
+            if metadata["status"] != "ok":
+                metadata["status"] = "cancelled"
+            raise
+        except GenerationInterrupted as exc:
+            metadata["reason"] = exc.reason
+            raise
+        except (APITimeoutError, httpx.TimeoutException, TimeoutError):
+            metadata["reason"] = "timeout"
+            raise
+        except (APIConnectionError, httpx.TransportError):
+            metadata["reason"] = "connection"
+            raise
+        finally:
+            metadata.setdefault("total_ms", round((perf_counter() - started) * 1000, 2))
+            if span:
+                span.update(metadata=metadata)
+            log_event(logging.INFO, "chat.completed", **metadata)
+
+
 @app.post("/api/chat")
 async def chat(request: Request, body: ChatRequest):
-    async with request.app.state.embedding_manager.access.read():
-        return await request.app.state.conversation.ask(body.session_id, body.question, body.model_id)
+    async with trace_answer(request, False) as finish, request.app.state.embedding_manager.access.read():
+        result = await request.app.state.conversation.ask(body.session_id, body.question, body.model_id)
+        return finish(result)
 
 
 @app.post("/api/chat/stream")
@@ -312,21 +515,21 @@ async def chat_stream(request: Request, body: ChatRequest):
 
     async def events():
         try:
-            async with request.app.state.embedding_manager.access.read():
+            async with trace_answer(request, True) as finish, request.app.state.embedding_manager.access.read():
                 stream = request.app.state.conversation.ask_stream(body.session_id, body.question, body.model_id)
                 async with aclosing(stream):
                     async for event, payload in stream:
-                        yield encode(event, payload)
-        except ValueError as exc:
-            yield encode("error", {"detail": str(exc)})
-        except KeyError:
-            yield encode("error", {"detail": "指定的对话模型不存在"})
-        except (httpx.HTTPError, APIError) as exc:
-            logger.warning("流式问答的模型服务调用失败：%s", type(exc).__name__)
-            yield encode("error", {"detail": "模型服务连接或响应异常，请检查模型配置"})
+                        yield encode(event, finish(payload) if event == "done" else payload)
+        except (APITimeoutError, httpx.TimeoutException, TimeoutError):
+            yield encode("error", {"detail": "模型响应超时，回答未完成，请重试", "request_id": request.state.request_id})
+        except (APIConnectionError, httpx.TransportError):
+            yield encode("error", {"detail": "与模型服务的连接中断，回答未完成，请重试", "request_id": request.state.request_id})
+        except (ValueError, KeyError, httpx.HTTPError, APIError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else "模型或知识库暂不可用，请检查服务配置"
+            yield encode("error", {"detail": message, "request_id": request.state.request_id})
         except Exception:
-            logger.exception("流式问答失败")
-            yield encode("error", {"detail": "问答处理失败，请查看服务日志"})
+            logger.exception("流式问答失败：%s", request.state.request_id)
+            yield encode("error", {"detail": "流式问答失败，请稍后重试", "request_id": request.state.request_id})
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={
         "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
@@ -370,7 +573,8 @@ async def dataset_contents(request: Request, dataset: str):
 
 @app.post("/api/evaluations/datasets/business")
 async def import_dataset(request: Request, file: Annotated[UploadFile, File()]):
-    return request.app.state.evaluation.import_business(await file.read(10 * 1024 * 1024 + 1))
+    content = await file.read(10 * 1024 * 1024 + 1)
+    return await run_in_thread(request.app.state.evaluation.import_business, content)
 
 
 @app.post("/api/evaluations/runs")

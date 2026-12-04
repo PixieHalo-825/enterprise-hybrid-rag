@@ -9,6 +9,8 @@ const state = {
   documentPrevious: [],
   documentNext: null,
   documentRequest: 0,
+  documentTimer: null,
+  documentProcessing: false,
   runs: [],
   selectedRun: null,
   selectedCases: [],
@@ -378,9 +380,11 @@ async function sendQuestion(question) {
   let sources = [];
   let frame = null;
   let completed = false;
+  let requestId = "";
   try {
     const response = await apiResponse("/api/chat/stream", { method: "POST", signal: controller.signal,
       body: { session_id: state.session, question, model_id: state.chatModelId } });
+    requestId = response.headers.get("X-Request-ID");
     for await (const [event, data] of readChatEvents(response.body)) {
       if (event === "stage") {
         status.textContent = phases[data.stage];
@@ -413,7 +417,8 @@ async function sendQuestion(question) {
     refreshSessions().catch(showError);
   } catch (error) {
     const stopped = controller.signal.aborted;
-    status.textContent = stopped ? "已停止生成" : error.message;
+    const detail = error instanceof TypeError ? "回答连接中断，请重试" : error.message;
+    status.textContent = stopped ? "已停止生成" : requestId ? `${detail}（请求 ID：${requestId}）` : detail;
     pending.querySelector(".message-label").textContent = `知识助手 · ${stopped ? "已停止" : "未完成"}`;
     if (!stopped) content.classList.add("message-error");
     if (!answer) content.textContent = status.textContent;
@@ -509,6 +514,7 @@ function openModelForm(profile = null) {
   $("#model-name").value = profile?.name || "";
   $("#model-base-url").value = profile?.base_url || "";
   $("#model-id").value = profile?.model || "";
+  if (profile) $("#model-max-output-tokens").value = profile.max_output_tokens;
   $("#model-extra-body").value = JSON.stringify(profile?.extra_body || {}, null, 2);
   $("#model-api-key").disabled = false;
   $("#model-api-key").placeholder = profile?.has_api_key ? "留空表示保留原密钥" : "填写服务提供的 API 密钥";
@@ -551,6 +557,7 @@ async function saveModel() {
     name: $("#model-name").value.trim(), base_url: $("#model-base-url").value.trim(),
     model: $("#model-id").value.trim(), api_key: $("#model-api-key").value.trim() || null,
     clear_api_key: $("#model-clear-key").checked, extra_body: extraBody,
+    max_output_tokens: Number($("#model-max-output-tokens").value),
   };
   button.disabled = true;
   try {
@@ -610,6 +617,7 @@ function renderEmbeddingModels() {
   const list = $("#embedding-model-list");
   list.replaceChildren();
   $("#add-embedding-model").disabled = embeddingSwitching();
+  $("#reindex-documents").disabled = embeddingSwitching();
   for (const profile of state.embeddingModels) {
     const card = document.createElement("article");
     card.className = "model-card";
@@ -632,7 +640,7 @@ function renderEmbeddingModels() {
 function renderEmbeddingProgress() {
   const progress = state.embeddingSwitch;
   $("#embedding-progress").hidden = progress.status === "idle";
-  const labels = { queued: "等待重建", running: "正在重建向量索引", completed: "向量模型已切换", failed: "向量模型切换失败", cancelled: "向量模型切换已取消" };
+  const labels = { queued: "等待重建", running: "正在重建向量索引", completed: "向量索引重建完成", failed: "向量索引重建失败", cancelled: "向量索引重建已取消" };
   $("#embedding-progress-label").textContent = labels[progress.status] || progress.status;
   $("#embedding-progress-count").textContent = `${progress.completed || 0} / ${progress.total || 0} 份`;
   $("#embedding-progress-bar").style.width = `${progress.total ? progress.completed / progress.total * 100 : progress.status === "completed" ? 100 : 0}%`;
@@ -647,7 +655,7 @@ async function pollEmbeddingSwitch() {
   } else {
     state.embeddingPollTimer = null;
     await Promise.all([refreshEmbeddingModels(), refreshOverview()]);
-    if (state.embeddingSwitch.status === "completed") notify("向量模型已切换，索引重建完成");
+    if (state.embeddingSwitch.status === "completed") notify("向量索引重建完成");
     if (state.embeddingSwitch.error) notify(state.embeddingSwitch.error, true);
   }
 }
@@ -747,7 +755,15 @@ async function refreshDocuments(reset = false) {
   if (state.documentCursor) parameters.set("cursor", state.documentCursor);
   const result = await api(`/api/documents?${parameters}`);
   if (requestId !== state.documentRequest) return;
-  state.documents = result.items;
+  state.documents = [...(state.documentCursor ? [] : result.ingestion), ...result.items];
+  clearTimeout(state.documentTimer);
+  if (result.processing) {
+    state.documentTimer = setTimeout(() => {
+      if ($("#view-documents").classList.contains("active")) refreshDocuments().catch(showError);
+    }, 1500);
+  }
+  if (state.documentProcessing && !result.processing) refreshOverview().catch(showError);
+  state.documentProcessing = result.processing;
   state.documentNext = result.next_cursor;
   renderDocuments();
   await refreshOverview();
@@ -760,9 +776,29 @@ function renderDocuments() {
   body.replaceChildren();
   for (const document of documents) {
     const row = window.document.createElement("tr");
-    row.innerHTML = `<td><div class="document-name"><span class="file-icon">${icon("file")}</span><div>${escapeHtml(document.filename)}<div class="file-meta">${escapeHtml(document.id)}</div></div></div></td><td>${document.pages} 页 / ${document.chunk_count} 片段</td><td>${escapeHtml(formatDate(document.created_at))}</td><td class="right"><button class="icon-button download" title="下载原文" aria-label="下载 ${escapeHtml(document.filename)}">${icon("download")}</button><button class="icon-button delete" title="删除文档" aria-label="删除 ${escapeHtml(document.filename)}">${icon("trash")}</button></td>`;
-    row.querySelector(".download").addEventListener("click", () => downloadDocument(document).catch(showError));
-    row.querySelector(".delete").addEventListener("click", () => deleteDocument(document).catch(showError));
+    const ready = document.status === "ready";
+    const processing = document.status === "processing";
+    const label = { ready: "就绪", processing: "处理中", failed: "入库失败" }[document.status];
+    const detail = ready ? `${document.pages} 页 / ${document.chunk_count} 片段` : document.error ?? "正在排队或建立索引";
+    const scanned = document.skipped_scanned_pages.length ? `跳过扫描页：${document.skipped_scanned_pages.join("、")}` : "";
+    row.innerHTML = `<td><div class="document-name"><span class="file-icon">${icon("file")}</span><div>${escapeHtml(document.filename)}<div class="file-meta">${escapeHtml(document.id)}</div></div></div></td><td>${label}<div class="file-meta">${escapeHtml(detail)}${scanned ? `<br>${escapeHtml(scanned)}` : ""}</div></td><td>${escapeHtml(formatDate(document.created_at))}</td><td class="right"></td>`;
+    const actions = row.lastElementChild;
+    if (ready) {
+      actions.innerHTML = `<button class="icon-button download" title="下载原文" aria-label="下载原文">${icon("download")}</button><button class="button secondary replace" type="button">覆盖</button>`;
+      actions.querySelector(".download").addEventListener("click", () => downloadDocument(document).catch(showError));
+      actions.querySelector(".replace").addEventListener("click", () => {
+        if (!confirm(`选择新文件以覆盖“${document.filename}”。新版本就绪前仍可检索旧版本。`)) return;
+        const picker = window.document.createElement("input");
+        picker.type = "file";
+        picker.accept = $("#document-file").accept;
+        picker.addEventListener("change", () => uploadFiles([...picker.files], document.id).catch(showError));
+        picker.click();
+      });
+    }
+    if (!processing) {
+      actions.insertAdjacentHTML("beforeend", `<button class="icon-button delete" title="删除记录" aria-label="删除记录">${icon("trash")}</button>`);
+      actions.querySelector(".delete").addEventListener("click", () => deleteDocument(document).catch(showError));
+    }
     body.append(row);
   }
   $("#documents-empty").hidden = documents.length > 0;
@@ -792,28 +828,24 @@ async function deleteDocument(document) {
   await refreshDocuments();
 }
 
-async function uploadFiles(files) {
+async function uploadFiles(files, replaceId = null) {
   const button = $("#upload-button");
   button.disabled = true;
   let succeeded = 0;
   const errors = [];
-  const skippedPages = [];
   try {
     for (const file of files) {
-      button.textContent = `正在处理 ${succeeded + errors.length + 1} / ${files.length}`;
+      button.textContent = `正在上传 ${succeeded + errors.length + 1} / ${files.length}`;
       const data = new FormData();
       data.append("file", file);
       try {
-        const result = await api("/api/documents", { method: "POST", body: data });
+        const query = replaceId ? `?replace_id=${encodeURIComponent(replaceId)}` : "";
+        await api(`/api/documents${query}`, { method: "POST", body: data });
         succeeded += 1;
-        if (result.skipped_scanned_pages.length) {
-          skippedPages.push(`${file.name}（第 ${result.skipped_scanned_pages.join("、")} 页）`);
-        }
       } catch (error) { errors.push(`${file.name}：${error.message}`); }
     }
-    await refreshDocuments(true);
-    const messages = [`已上传 ${succeeded} 份文档`];
-    if (skippedPages.length) messages.push(`跳过扫描图像页：${skippedPages.join("；")}`);
+    await Promise.all([refreshDocuments(true), refreshOverview()]);
+    const messages = [`已受理 ${succeeded} 份文档，后台正在入库`];
     if (errors.length) messages.push(errors.join("；"));
     notify(messages.join("；"), errors.length > 0);
   } finally {
@@ -1036,6 +1068,13 @@ function bindEvents() {
   $("#close-model-dialog").addEventListener("click", () => $("#model-dialog").close());
   $("#cancel-model").addEventListener("click", () => $("#model-dialog").close());
   $("#model-form").addEventListener("submit", (event) => { event.preventDefault(); saveModel(); });
+  $("#reindex-documents").addEventListener("click", async () => {
+    if (!confirm("用当前模型和分块配置从原件重建整个索引？重建期间可以继续检索。")) return;
+    try {
+      await api("/api/documents/reindex", { method: "POST" });
+      await refreshEmbeddingModels();
+    } catch (error) { showError(error); }
+  });
   $("#add-embedding-model").addEventListener("click", () => openEmbeddingForm());
   $("#embedding-backend").addEventListener("change", updateEmbeddingFields);
   $("#embedding-clear-key").addEventListener("change", (event) => {

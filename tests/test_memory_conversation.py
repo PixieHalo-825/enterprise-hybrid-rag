@@ -22,7 +22,8 @@ async def test_out_of_range_citations_do_not_discard_answer(settings, caplog):
     )
     memory = LocalMemory(settings)
     store = SimpleNamespace(stats=AsyncMock(return_value={"documents": 1}))
-    retriever = SimpleNamespace(search=AsyncMock(return_value=[SearchHit(chunks[0], 1)]))
+    hits = [SearchHit(chunks[0], 1)]
+    retriever = SimpleNamespace(candidates=AsyncMock(return_value=hits), finish=AsyncMock(return_value=hits))
     service = ConversationService(settings, store, memory, retriever, models)
     result = await service.ask("session-0001", "问题")
     assert result["valid_citations"] == [1]

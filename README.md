@@ -6,14 +6,22 @@
 
 ## 功能
 
-- **文档入库**：解析 PDF、TXT 和 Markdown，按页分块并生成向量；问答结果可查看原文片段和页码。
+- **文档入库**：后台解析 PDF、Word、Excel、TXT 和 Markdown，按页分块并生成向量。页面显示任务状态，问答结果可查看原文片段和页码。
 - **混合检索**：并行执行 BM25 关键词检索和向量检索，使用加权 RRF 融合排名，可选 BGE 重排序。
 - **对话记忆**：结合最近对话和相关历史，支持追问改写与上下文长度控制。
 - **模型管理**：通过页面管理 OpenAI 兼容对话模型，以及本地或 OpenAI 兼容的向量模型；切换向量模型时重建索引。
 - **检索评估**：内置 12 份模拟文档和 60 个问题，支持导入业务评估集，比较 Hit Rate、Recall、MRR 和 P95 检索耗时。
 - **可观测性**：可选择接入 Langfuse，记录模型调用和评估结果。
 
-## 最近更新（2026-12-01 · v0.3）
+## 最近更新（2026-12-02 · v0.4）
+
+- 文档上传先返回受理状态，知识库页面自动刷新。上传同名文件会覆盖原文档，也可以在列表中选中“覆盖”并指定新文件。新版本入库失败时，旧版本仍可检索。
+- 模型管理增加“按原件重建”，可以用当前模型重新解析和分块；修改 `.env` 中的向量模型配置后，也可以停服执行重建命令。
+- 普通与流式问答返回请求 ID 和分阶段耗时，便于和结构化日志、Langfuse 记录关联。
+- 新增应用容器、就绪探针和 GitHub Actions 验证流程。
+- 修复问答生成中途截断：默认输出上限提高到 4096 token，可按模型配置；达到上限或连接中断时保留已生成的文字，并提示回答未完成。未完成的回答不写入会话历史。
+
+### 2026-12-01 · v0.3
 
 - 问答支持流式输出、阶段提示和停止生成；完整回答保存到历史会话，支持切换和删除。Markdown 回答中的引用可以定位到来源卡片。
 - 新增 Word、Excel 和 PDF 表格解析，PDF 引用保留跨页范围。纯扫描页仍需先做 OCR。
@@ -45,7 +53,7 @@
 
 ### 1. 准备环境
 
-需要 Windows、Python 3.10 或更高版本（包含 tkinter）。生成问答需要可用的 OpenAI 兼容对话接口；本地向量模型在下载后无需向量服务。安装依赖和下载模型需要网络访问。克隆私有仓库前，请使用有权限的 GitHub 账号完成身份验证。
+需要 Windows、Python 3.11 或更高版本（包含 tkinter）。生成问答需要可用的 OpenAI 兼容对话接口；本地向量模型在下载后无需向量服务。安装依赖和下载模型需要网络访问。克隆私有仓库前，请使用有权限的 GitHub 账号完成身份验证。
 
 在 PowerShell 中执行：
 
@@ -144,6 +152,24 @@ REDIS_URL=redis://127.0.0.1:6379/0
 随后重启知识库服务，并在页面输入 `APP_ACCESS_KEY`。若 Elasticsearch 启用了认证，还需设置 `ELASTICSEARCH_USERNAME` 和 `ELASTICSEARCH_PASSWORD`。
 
 企业模式下，原始文件仍保存在本地 `DATA_DIR/enterprise/originals`，备份时需要同时保存数据目录和 Elasticsearch、Redis 数据。
+
+### 使用 Docker Compose 启动全栈
+
+在 `.env` 设置 `APP_MODE=enterprise`、`APP_ACCESS_KEY` 和可用的模型配置，再运行 `docker compose up -d --build --wait`。应用监听 `http://127.0.0.1:8000`，使用独立的 Docker 数据卷。`GET /api/health` 检查应用是否存活；`GET /api/ready` 检查应用初始化、数据目录、模型配置以及企业模式的 Elasticsearch / Redis，任一检查失败时返回 `503` 和明细。模型检查验证配置和本地文件；调用外部模型可在「模型管理」中单独测试。
+
+如果要复用 Windows 已下载的本地模型，在 `.env` 设置 `INSTALL_LOCAL_MODELS=true` 和 `KNOWLEDGE_MODELS_VOLUME=./data/models`，把模型路径写成容器内相对路径（例如 `EMBEDDING_MODEL_PATH=./data/models/bge-m3`），设备使用 `cpu`。模型权重不会随镜像构建下载。使用 TEI 重排时，设置 `RERANK_BACKEND=tei`、`RERANK_ENABLED=true`，再用 `docker compose --profile models up -d --build --wait` 启动。
+
+### 从原件重建索引
+
+只调整分块或希望按当前模型重建时，在「模型管理」点“按原件重建”。重建期间继续读取旧索引，完成后切换新索引。
+
+如果修改了 `.env` 中的 `EMBEDDING_MODEL`、`EMBEDDING_DIMENSIONS` 或其他向量设置，先停止知识库服务（企业模式的 Elasticsearch、Redis 保持运行），在项目根目录执行：
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.reindex
+```
+
+命令默认使用 `.env` 中的向量设置；加 `--active-profile` 可沿用页面当前启用的配置。该命令保留文档 ID。覆盖上传则生成新文档 ID；业务评估集引用了旧 ID 时，需要更新对应的 `relevant_document_ids`。
 
 ### 启用重排序
 
@@ -252,7 +278,7 @@ sample_data/          虚构演示文档和问题
 launcher.py           Windows 图形启动器
 启动知识库.bat        Windows 启动入口
 .env.example          配置模板
-docker-compose.yml    Elasticsearch、Redis 和重排服务
+docker-compose.yml    应用、Elasticsearch、Redis 和重排服务
 requirements.txt      Python 依赖
 ```
 

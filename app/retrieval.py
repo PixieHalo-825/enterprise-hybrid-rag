@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+from time import perf_counter
 
 from app.config import Settings
 from app.domain import SearchHit
@@ -16,16 +17,25 @@ class Retriever:
         candidates = await self.candidates(query, strategy, top_k)
         return await self.finish(query.strip(), candidates, rerank, top_k)
 
-    async def candidates(self, query: str, strategy: str, top_k: int):
+    async def candidates(self, query: str, strategy: str, top_k: int, timings: dict | None = None):
         query = query.strip()
         if not query:
             raise ValueError("请输入检索问题")
         count = max(self.settings.candidate_count, top_k)
+        async def keyword_search():
+            started = perf_counter()
+            try:
+                return await self.store.keyword_search(query, count)
+            finally:
+                if timings is not None:
+                    timings["keyword_ms"] = round((perf_counter() - started) * 1000, 2)
+
         keyword_task = None
         if strategy in {"keyword", "hybrid"}:
-            keyword_task = asyncio.create_task(self.store.keyword_search(query, count))
+            keyword_task = asyncio.create_task(keyword_search())
         vector_hits = []
         if strategy in {"vector", "hybrid"}:
+            started = perf_counter()
             try:
                 vector = await self.models.embed_query(query)
                 vector_hits = await self.store.vector_search(vector, count)
@@ -37,6 +47,9 @@ class Retriever:
                     keyword_task.cancel()
                     await asyncio.gather(keyword_task, return_exceptions=True)
                 raise
+            finally:
+                if timings is not None:
+                    timings["vector_ms"] = round((perf_counter() - started) * 1000, 2)
         keyword_hits = await keyword_task if keyword_task else []
 
         if strategy == "hybrid":

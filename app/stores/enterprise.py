@@ -2,7 +2,7 @@ import asyncio
 import logging
 
 from elasticsearch import AsyncElasticsearch
-from elasticsearch.helpers import async_bulk
+from elasticsearch.helpers import async_bulk, async_scan
 
 from app.config import Settings
 from app.domain import Chunk, Document, SearchHit
@@ -51,6 +51,11 @@ class EnterpriseStore:
         current = current or {"type": "text", "analyzer": "standard"}
         return {**current, "fields": {**current.get("fields", {}), **analyzers}}
 
+    def _filename_mapping(self, current=None):
+        mapping = self._text_mapping(current)
+        mapping["fields"]["exact"] = {"type": "keyword"}
+        return mapping
+
     async def initialize(self):
         await self.es.info()
         identity = {"embedding_model": self.settings.embedding_model,
@@ -58,7 +63,7 @@ class EnterpriseStore:
                     "embedding_endpoint_hash": self.settings.embedding_endpoint_hash()}
         expected = {**identity, "keyword_schema": 2, "keyword_analyzer": self.settings.es_analyzer}
         layouts = {
-            self.document_index: {"id": {"type": "keyword"}, "filename": self._text_mapping(),
+            self.document_index: {"id": {"type": "keyword"}, "filename": self._filename_mapping(),
                                   "created_at": {"type": "date"}, "embedding_model": {"type": "keyword"},
                                   "embedding_endpoint_hash": {"type": "keyword"}},
             self.chunk_index: {"id": {"type": "keyword"}, "document_id": {"type": "keyword"},
@@ -75,6 +80,7 @@ class EnterpriseStore:
         for index, found in exists.items():
             if not found:
                 continue
+            index_meta = {**expected, "exact_filename": True} if index == self.document_index else expected
             mapping = await self.es.indices.get_mapping(index=index)
             mapped = mapping[index]["mappings"]
             meta = mapped.get("_meta", {})
@@ -82,22 +88,25 @@ class EnterpriseStore:
                 raise ValueError("Elasticsearch 索引的向量模型、维度或服务地址与当前配置不一致，请重新建立索引")
             if index == self.chunk_index and mapped["properties"]["embedding"]["dims"] != self.settings.embedding_dimensions:
                 raise ValueError("Elasticsearch 索引向量维度与当前配置不一致，请重新建立索引")
-            if meta != expected:
+            if meta != index_meta:
                 fields = {name: self._text_mapping(mapped["properties"][name])
                           for name in ("filename", "text") if name in layouts[index]}
                 if index == self.chunk_index:
                     fields["page_end"] = layouts[index]["page_end"]
-                if any(set(self.keyword_fields) - mapped["properties"][name].get("fields", {}).keys()
-                       for name in fields if name != "page_end") or meta.get("keyword_schema") != 2:
+                else:
+                    fields["filename"] = self._filename_mapping(mapped["properties"]["filename"])
+                if any(set(field.get("fields", {})) - mapped["properties"][name].get("fields", {}).keys()
+                       for name, field in fields.items() if name != "page_end") or meta.get("keyword_schema") != 2:
                     await self.es.indices.put_mapping(index=index, properties=fields)
                     # 刷新新增多字段的倒排索引。已保存的向量保持不变。
                     updated = await self.es.options(request_timeout=None).update_by_query(index=index, refresh=True)
                     if updated.get("timed_out") or updated.get("failures"):
                         raise ValueError("Elasticsearch 关键词索引更新未完成")
-                await self.es.indices.put_mapping(index=index, meta=expected)
+                await self.es.indices.put_mapping(index=index, meta=index_meta)
         for index, found in exists.items():
             if not found:
-                await self.es.indices.create(index=index, mappings={"_meta": expected, "properties": layouts[index]})
+                index_meta = {**expected, "exact_filename": True} if index == self.document_index else expected
+                await self.es.indices.create(index=index, mappings={"_meta": index_meta, "properties": layouts[index]})
 
     async def add_document(self, document: Document, chunks: list[Chunk], vectors, original: bytes | None):
         async with self.lock:
@@ -151,6 +160,29 @@ class EnterpriseStore:
             await self.es.delete(index=self.document_index, id=document_id, refresh="wait_for")
             await run_in_thread((self.originals_dir / document_id).unlink, missing_ok=True)
 
+    async def retire_document(self, document: Document):
+        # 删除旧版本前保留 Elasticsearch 快照，分批删除失败时恢复原索引。
+        async with self.lock:
+            query = {"term": {"document_id": document.id}}
+            actions = [
+                {"_index": self.chunk_index, "_id": hit["_id"], "_source": hit["_source"]}
+                async for hit in async_scan(self.es, index=self.chunk_index, query={"query": query})
+            ]
+            try:
+                result = await self.es.delete_by_query(index=self.chunk_index, query=query, refresh=True)
+                if result["deleted"] != len(actions) or result.get("timed_out") or result.get("failures"):
+                    raise ValueError("旧版本索引删除未完成")
+                await self.es.delete(index=self.document_index, id=document.id, refresh="wait_for")
+            except Exception:
+                await async_bulk(self.es, actions, chunk_size=200, refresh="wait_for")
+                await self.es.index(index=self.document_index, id=document.id,
+                                    document=document.model_dump(), refresh="wait_for")
+                raise
+            try:
+                await run_in_thread((self.originals_dir / document.id).unlink, missing_ok=True)
+            except OSError:
+                logger.exception("清理旧版本原文件失败：%s", document.id)
+
     async def list_documents(self, limit: int = 50, query: str = "", cursor: str | None = None):
         query = query.strip()
         condition = {"match_all": {}}
@@ -166,6 +198,12 @@ class EnterpriseStore:
         page = hits[:limit]
         next_cursor = encode_cursor(page[-1]["sort"]) if len(hits) > limit else None
         return [Document.model_validate(item["_source"]) for item in page], next_cursor
+
+    async def find_by_filename(self, filename: str):
+        result = await self.es.search(index=self.document_index, size=1, query={"term": {"filename.exact": filename}},
+                                      sort=[{"created_at": "desc"}, {"id": "desc"}])
+        hits = result["hits"]["hits"]
+        return Document.model_validate(hits[0]["_source"]) if hits else None
 
     async def get_document(self, document_id: str):
         if not await self.es.exists(index=self.document_index, id=document_id):

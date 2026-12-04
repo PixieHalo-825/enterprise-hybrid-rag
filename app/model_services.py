@@ -1,6 +1,6 @@
 import asyncio
 import math
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -11,6 +11,24 @@ from app.config import Settings
 from app.domain import SearchHit
 from app.model_registry import ModelProfile, ModelRegistry
 from app.stores.local import run_in_thread
+
+
+class GenerationInterrupted(ValueError):
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail)
+        self.reason = reason
+
+
+def require_finished(reason: str | None, max_output_tokens: int):
+    if reason == "stop":
+        return
+    if reason == "length":
+        raise GenerationInterrupted("length", f"回答达到模型输出上限（当前设置为 {max_output_tokens} token），可在模型管理中调高上限或缩小问题范围")
+    if reason == "content_filter":
+        raise GenerationInterrupted("content_filter", "模型服务因内容过滤停止了回答")
+    if not reason:
+        raise GenerationInterrupted("missing_finish_reason", "模型连接提前结束，没有确认回答完成，请重试")
+    raise GenerationInterrupted("unexpected_finish_reason", "模型服务未正常完成回答，请检查所选模型的接口配置")
 
 
 class ModelServices:
@@ -42,7 +60,8 @@ class ModelServices:
     def chat(self, profile: ModelProfile):
         if not profile.api_key:
             raise ValueError(f"请先在模型管理中配置“{profile.name}”的 API 密钥")
-        signature = (profile.model, profile.base_url, profile.api_key, profile.model_dump_json(include={"extra_body"}))
+        signature = (profile.model, profile.base_url, profile.api_key, profile.max_output_tokens,
+                     profile.model_dump_json(include={"extra_body"}))
         cached = self._chat_clients.get(profile.id)
         if cached is None or cached[0] != signature:
             client = ChatOpenAI(
@@ -50,7 +69,7 @@ class ModelServices:
                 base_url=profile.base_url,
                 api_key=profile.api_key,
                 temperature=0.1,
-                max_tokens=1024,
+                max_tokens=profile.max_output_tokens,
                 timeout=120,
                 max_retries=0,
                 stream_usage=True,
@@ -74,6 +93,16 @@ class ModelServices:
                 host=self.settings.langfuse_host,
             )
         return self._langfuse
+
+    def answer_trace(self, request_id: str, streaming: bool):
+        client = self.langfuse()
+        if client is None:
+            return nullcontext()
+        return client.start_as_current_observation(
+            name="knowledge.chat", as_type="span",
+            trace_context={"trace_id": client.create_trace_id(seed=request_id)},
+            metadata={"request_id": request_id, "streaming": streaming},
+        )
 
     def callbacks(self, session_id: str):
         if not self.settings.langfuse_enabled:
@@ -162,18 +191,23 @@ class ModelServices:
                 [SystemMessage(content=system), HumanMessage(content=human)],
                 config=self.callbacks(session_id),
             )
+        require_finished(message.response_metadata.get("finish_reason"), profile.max_output_tokens)
         if not isinstance(message.content, str) or not message.content.strip():
             raise ValueError("模型没有返回有效文本")
         return message.content.strip(), message.usage_metadata or {}
 
     async def stream_complete(self, system: str, human: str, session_id: str, profile: ModelProfile):
         messages = [SystemMessage(content=system), HumanMessage(content=human)]
+        finish_reason = None
         with tracing_context(enabled=False):
             stream = self.chat(profile).astream(messages, config=self.callbacks(session_id))
             async with aclosing(stream):
                 async for chunk in stream:
+                    if reason := chunk.response_metadata.get("finish_reason"):
+                        finish_reason = reason
                     if chunk.text or chunk.usage_metadata:
                         yield chunk.text, chunk.usage_metadata
+        require_finished(finish_reason, profile.max_output_tokens)
 
     async def close(self):
         await self._rerank_client.aclose()
